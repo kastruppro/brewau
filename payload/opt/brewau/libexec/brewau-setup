@@ -907,9 +907,13 @@ return_cask_apps() {
       return 1
     fi
     # Its pin would keep the owner from removing it.
-    if brewau_acl "${app}" | grep -Fxq "${BREWAU_APP_ACL_SHOWN}"; then
-      prefix_permission_change --uninstall chmod -h -a "${BREWAU_APP_ACL}" "${app}" ||
-        { rm -f "${json}"; return 1; }
+    if brewau_app_has_pin "${app}"; then
+      if [[ "$(brewau_acl "${app}")" == "${BREWAU_APP_ACL_SHOWN}" ]]; then
+        prefix_permission_change --uninstall brewau_unpin_app "${app}" ||
+          { rm -f "${json}"; return 1; }
+      else
+        brewau_manual_unpin "${app}"
+      fi
     fi
     prefix_permission_change --uninstall find -P -d "${app}" -user "${BREWAU_USER}" \
       \( -type d -o -links 1 \) -exec chown -hn "${owner}:80" {} + ||

@@ -235,7 +235,11 @@ doctor_app_protection() {
   pending_protection_guidance
   while IFS= read -r app; do
     if brewau_app_has_pin "${app}"; then
-      echo "  - Legacy brewau pin: ${app}. Run brewau run to try removing it."
+      if [[ "$(brewau_acl "${app}")" == "${BREWAU_APP_ACL_SHOWN}" ]]; then
+        echo "  - Legacy brewau pin: ${app}. Run brewau run to try removing it."
+      else
+        brewau_manual_unpin "${app}"
+      fi
     fi
   done < <(brewau_cask_app_paths "${BREWAU_STATE_DIR}/catalog.json")
   for file in "${BREWAU_STATE_DIR}/last-result.json" "${BREWAU_STATE_DIR}/blocked-casks.json"; do

@@ -305,9 +305,8 @@ cask_command() {
 # could have changed that code. $@ are the arguments after the subcommand;
 # without package names, every cask counts.
 cask_apps_protected() {
-  local unprotected rc=0 arg names=0 backups=()
-  if [[ -n "${prepare_cask_backups:-}" ]]; then backups=(--prepare-upgrade "${prepare_cask_backups}"); fi
-  unprotected="$(brewau_protect_installed_apps ${backups[@]+"${backups[@]}"} /usr/bin/sudo -n)" || rc=$?
+  local unprotected rc=0 arg names=0
+  unprotected="$(brewau_protect_installed_apps /usr/bin/sudo -n)" || rc=$?
   case "${rc}" in
     0) return 0 ;;
     2) deny "the installed casks could not be listed to check their apps"; return ;;
@@ -416,14 +415,19 @@ run_policy() {
     run_system_services "$@"
     exit
   fi
+  local arg
+  for arg in ${args[@]+"${args[@]}"}; do
+    case "${cmd}:${arg}" in
+      *:--help | *:-h | *:--usage | *:-\\? | upgrade:-n | upgrade:--dry-run | install:-n | install:--dry-run | \
+        uninstall:-n | uninstall:--dry-run | remove:-n | remove:--dry-run | rm:-n | rm:--dry-run)
+        BREWAU_PASSTHROUGH_ENV+=" HOMEBREW_NO_AUTO_UPDATE=1"
+        brewau_exec_brew "$@"
+        return
+        ;;
+    esac
+  done
   if cask_command "${CASK_UNINSTALL_COMMANDS}" "${cmd}" ${args[@]+"${args[@]}"}; then
-    local protected=0 prepare_cask_backups="" arg
-    if cask_command "${CASK_INSTALL_COMMANDS}" "${cmd}" ${args[@]+"${args[@]}"}; then
-      for arg in ${args[@]+"${args[@]}"}; do
-        [[ "${arg}" == -* ]] || prepare_cask_backups+=" ${arg##*/}"
-      done
-      prepare_cask_backups="${prepare_cask_backups:-*}"
-    fi
+    local protected=0
     trap '' INT TERM HUP QUIT PIPE TSTP
     cask_apps_protected ${args[@]+"${args[@]}"} || protected=$?
     trap - INT TERM HUP QUIT PIPE TSTP

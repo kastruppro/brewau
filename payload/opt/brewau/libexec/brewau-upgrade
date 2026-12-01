@@ -370,7 +370,7 @@ protection_versions() {
 protect_for_upgrade() {
   local report rc=0 token cause app operation version installed metadata deferred item count
   local file="${BREWAU_STATE_DIR}/pending-protection.json" old='{"items":[]}' next='{"items":[]}'
-  report="$(brewau_protect_installed_apps --prepare-upgrade "${backup_tokens:-}" --report-reasons '' /usr/bin/sudo -n)" || rc=$?
+  report="$(brewau_protect_installed_apps --report-reasons '' /usr/bin/sudo -n)" || rc=$?
   if [[ ${rc} == 2 || ( ${rc} != 0 && -z "${report}" ) ]]; then
     result_error protect protect-failed || return 1
     return 2
@@ -380,7 +380,7 @@ protect_for_upgrade() {
   plutil -replace unprotected -json '[]' "${RESULT}" || return 1
   while IFS=$'\t' read -r token cause app operation; do
     [[ -n "${token}" ]] || continue
-    if [[ "${cause}" == app-management && ( "${operation}" == unpin || "${operation}" == lock ) ]] &&
+    if [[ "${cause}" == app-management && ( "${operation}" == unpin || "${operation}" == lock || "${operation}" == lock+unpin ) ]] &&
       pending_app_path "${app}" && metadata="$(protection_versions "${token}")"; then
       IFS=$'\t' read -r version installed <<<"${metadata}"
       deferred=NO
@@ -441,7 +441,7 @@ run_upgrade() {
   # otherwise look like "nothing is outdated".
   # shellcheck disable=SC2086
   json="$(brew_run outdated --json=v2 ${greedy})" || enumeration_ok=0
-  local blocked_tokens="" deferred_protection="" failed_protection="" protect_rc=0 protection_after=0 backup_tokens=""
+  local blocked_tokens="" deferred_protection="" failed_protection="" protect_rc=0 protection_after=0
   if [[ ${enumeration_ok} == 1 ]]; then
     plutil -replace blocked -json '[]' "${RESULT}" || return 1
     local block_file="${BREWAU_STATE_DIR}/blocked-casks.json" block_count block_i metadata
@@ -456,12 +456,6 @@ run_upgrade() {
         blocked_tokens="${blocked_tokens} ${name##*/}"
         result_item blocked "${name}" cask "${version}" app-management "${installed}" || return 1
       fi
-    done
-  fi
-  if [[ ${enumeration_ok} == 1 ]] && output="$(outdated_names casks "${json}")"; then
-    for name in ${output}; do
-      if [[ "${name##*/}" != brewau ]] && ! brewau_in_words "${name##*/}" "${blocked_tokens}" &&
-        ! excluded "${name}"; then backup_tokens+=" ${name##*/}"; fi
     done
   fi
   protect_for_upgrade || { protect_rc=$?; [[ ${protect_rc} == 2 ]] || return 1; }
@@ -542,7 +536,7 @@ run_upgrade() {
       fi
     done
   done
-  if [[ -n "${casks}" ]]; then protection_after=1; backup_tokens=""; protect_for_upgrade || { [[ $? == 2 ]] || return 1; }; fi
+  if [[ -n "${casks}" ]]; then protection_after=1; protect_for_upgrade || { [[ $? == 2 ]] || return 1; }; fi
   # Replace the block list only after a successful outdated query, so offline
   # or failed enumeration cannot accidentally clear a block.
   if [[ ${enumeration_ok} == 1 ]]; then
@@ -622,7 +616,7 @@ run_scan() {
 # as _brewau, with only the existing protection operations running as root.
 protect_pending() (
   local file="${BREWAU_STATE_DIR}/pending-protection.json" catalog apps original pending count i token app operation report
-  local failed=0 denied=0 BREWAU_JOB=protect cask_count installed_tokens="" unpin_args=()
+  local failed=0 denied=0 BREWAU_JOB=protect cask_count installed_tokens="" retry refusal unpin_args=()
   local token_pattern='^[a-zA-Z0-9][a-zA-Z0-9._+@-]*$'
   # A lock may move the bundle into staging before copying it back.
   trap '' INT TERM HUP QUIT PIPE TSTP
@@ -668,7 +662,7 @@ protect_pending() (
       continue
     fi
     if ! pending_app_path "${app}" ||
-      [[ ( "${operation}" != lock && "${operation}" != pin && "${operation}" != unpin ) || ! -d "${app}" || -L "${app}" ]] ||
+      [[ ( "${operation}" != lock && "${operation}" != pin && "${operation}" != unpin && "${operation}" != lock+unpin ) || ! -d "${app}" || -L "${app}" ]] ||
       ! grep -Fxq -- "${token}"$'\t'"${app}" <<<"${apps}"; then
       log "${token}: failed (pending app does not match an installed cask artifact)"
       failed=1
@@ -684,21 +678,28 @@ protect_pending() (
       pending="$(plutil -replace "items.${i}.operation" -string unpin -o - - <<<"${pending}")" || return 1
     fi
     unpin_args=()
-    [[ "${operation}" == lock ]] || unpin_args=(--unpin-only)
-    if report="$(brewau_protect_apps "${catalog}" --report-reasons '' --only-app "${token}" "${app}" ${unpin_args[@]+"${unpin_args[@]}"} /usr/bin/sudo -n 2>/dev/null)"; then
+    if [[ "${operation}" == unpin ]]; then unpin_args=(--unpin-only); fi
+    if report="$(brewau_protect_apps "${catalog}" --report-reasons '' --only-app "${token}" "${app}" ${unpin_args[@]+"${unpin_args[@]}"} /usr/bin/sudo -n)"; then
       pending="$(plutil -remove "items.${i}" -o - - <<<"${pending}")" || return 1
-      if [[ "${operation}" == lock ]]; then log "${token}: protected"
+      if brewau_app_has_pin "${app}"; then log "${token}: legacy pin requires manual removal"
+      elif [[ "${operation}" != unpin ]]; then log "${token}: protected"
       else log "${token}: legacy pin cleared"; fi
-    elif [[ "${report}" == "${token}"$'\tapp-management\t'"${app}"$'\t'lock ||
-            "${report}" == "${token}"$'\tapp-management\t'"${app}"$'\t'unpin ]]; then
-      if [[ "${operation}" != "${report##*$'\t'}" ]]; then
-        pending="$(plutil -replace "items.${i}.operation" -string "${report##*$'\t'}" -o - - <<<"${pending}")" || return 1
-      fi
-      log "${token}: still refused by macOS App Management"
-      denied=3
     else
-      log "${token}: failed (trust or protection check)"
-      failed=1
+      retry="${operation}"
+      refusal="${token}"$'\tapp-management\t'"${app}"$'\t'
+      if [[ "${report}" == "${refusal}"lock || "${report}" == "${refusal}"unpin || "${report}" == "${refusal}"lock+unpin ]]; then
+        retry="${report##*$'\t'}"
+        if [[ "${operation}" == lock* && "${retry}" == unpin ]]; then retry=lock+unpin; fi
+        log "${token}: still refused by macOS App Management"
+        denied=3
+      else
+        if [[ "${operation}" == lock+unpin ]] && ! brewau_app_has_pin "${app}"; then retry=lock; fi
+        log "${token}: failed (trust or protection check)"
+        failed=1
+      fi
+      if [[ "${operation}" != "${retry}" ]]; then
+        pending="$(plutil -replace "items.${i}.operation" -string "${retry}" -o - - <<<"${pending}")" || return 1
+      fi
     fi
   done
   if [[ "${pending}" != "${original}" ]]; then

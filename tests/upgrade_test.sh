@@ -728,7 +728,7 @@ OUTPUT="$(protect_pending)"
 RC=$?
 check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 ]]' "an authoritative empty catalog drains obsolete items"
 
-# Exercise the real ACL, queue, and cleanup, stubbing Homebrew and sudo.
+# Exercise the real ACL and queue, stubbing Homebrew and sudo.
 (
 FAIL=0
 scenario "legacy pin refusal must defer before Homebrew backup"
@@ -746,8 +746,13 @@ MOCK_CATALOG="$(printf '{"casks":[{"token":"paseo","version":"2","installed":"1"
 PENDING="${BREWAU_STATE_DIR}/pending-protection.json"
 brewau_exec_brew() { brew_run "$@"; }
 fixture_sudo() {
-  [[ "$*" == "-n /bin/chmod -h -a everyone deny delete ${app}" ||
-     "$*" == "-n /bin/chmod -h -a# 0 ${app}" ]] || return 1
+  if [[ "$2" == /bin/bash ]]; then
+    echo "lock ${app}" >>"${CALLS}"
+    if [[ "${lock_failure:-0}" == 1 ]]; then echo "lock failed" >&2; return 1; fi
+    chmod g-w "${app}"
+    return
+  fi
+  [[ "$*" == "-n /bin/chmod -h -a everyone deny delete ${app}" ]] || return 1
   if [[ "${grant:-0}" == 0 ]]; then
     printf 'chmod: %s: Operation not permitted\n' "${app}" >&2
     return 1
@@ -755,7 +760,7 @@ fixture_sudo() {
   shift
   "$@"
 }
-brewau_protect_installed_apps() { real_protect_installed_apps "$1" "$2" "$3" "$4" fixture_sudo -n; }
+brewau_protect_installed_apps() { real_protect_installed_apps "$1" "$2" fixture_sudo -n; }
 brewau_protect_apps() { real_protect_apps "$@"; }
 run
 check '[[ ${RC} == 0 && "${STATUS}" == ok ]] && ! called "upgrade --cask paseo"' "daemon defers the pinned cask before invoking brew"
@@ -772,20 +777,46 @@ plutil -replace items.0.operation -string pin "${PENDING}"
 OUTPUT="$(real_protect_pending)"
 RC=$?
 check '[[ ${RC} == 3 && "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == unpin ]]' "refused legacy pin is updated to unpin"
-chmod +a 'everyone allow add_subdirectory' "${app}"
-grant=1
-OUTPUT="$(real_protect_pending)"
+chmod +a# 1 'everyone deny delete,writeattr' "${app}"
+mixed_acl="$(brewau_acl "${app}")"
+OUTPUT="$(real_protect_pending 2>&1)"
 RC=$?
 check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 &&
-  "$(brewau_acl "${app}")" == "group:everyone allow add_subdirectory" ]]' "protect-pending unpin removes the legacy ACE alone"
+  "$(brewau_acl "${app}")" == "${mixed_acl}" && "${OUTPUT}" == *"remove it manually"* ]]' "mixed ACL is left to the administrator without a pending unpin"
+: >"${CALLS}"
+MOCK_CASK_FAIL=paseo
+MOCK_CASK_ERROR="Permission denied @ rb_file_s_rename"
+run
+check 'called "upgrade --cask paseo" && [[ ${STATUS} == upgrade-failed && "$(brewau_acl "${app}")" == "${mixed_acl}" &&
+  "$(/usr/bin/readlink "${stage}/Paseo.app")" == "${app}" && "${OUTPUT}" == *"remove it manually"* ]]' \
+  "mixed deny-only ACL allows a normal attempt and a failed upgrade leaves the staging link present"
+check '[[ "$(plutil -extract items raw -o - "${PENDING}")" == 0 ]]' "mixed ACL does not defer a cask"
+unset MOCK_CASK_FAIL MOCK_CASK_ERROR
+chmod -N "${app}"
 enqueue paseo Paseo.app pin
 OUTPUT="$(real_protect_pending)"
 RC=$?
-check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 &&
-  "$(brewau_acl "${app}")" == "group:everyone allow add_subdirectory" ]]' "obsolete pin with no matching ACL disappears without modifying the app"
-chmod -N "${app}"
-run
-check 'called "upgrade --cask paseo" && [[ ${RC} == 0 && ! -L "${stage}/Paseo.app" ]]' "daemon removes the exact leftover link and invokes brew after successful unpin"
+check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 ]]' "obsolete pin with no matching ACL disappears"
+chmod g+w "${app}"
+chmod +a 'everyone deny delete' "${app}"
+enqueue paseo Paseo.app lock
+brewau_app_trusted() { return 0; }
+: >"${CALLS}"
+OUTPUT="$(real_protect_pending 2>&1)"
+RC=$?
+check '[[ ${RC} == 3 && "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == lock+unpin ]] &&
+  ! called "lock ${app}"' "an unpin refusal preserves the pending lock"
+grant=1
+lock_failure=1
+OUTPUT="$(real_protect_pending 2>&1)"
+RC=$?
+check '[[ ${RC} == 1 && "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == lock &&
+  -z "$(brewau_acl "${app}")" ]] && called "lock ${app}"' "a successful unpin leaves the failed lock queued"
+lock_failure=0
+OUTPUT="$(real_protect_pending 2>&1)"
+RC=$?
+check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 ]] &&
+  ! brewau_app_needs_protection "${app}"' "the retry clears the queue after locking the formerly pinned app"
 exit "${FAIL}"
 )
 check '[[ $? == 0 ]]' "real shell unpin pipeline regression checks"

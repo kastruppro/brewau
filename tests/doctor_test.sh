@@ -98,6 +98,10 @@ printf '{"casks":[{"token":"paseo","artifacts":[{"app":["Paseo.app"],"target":"%
   "${BREWAU_APPDIR}" >"${BREWAU_STATE_DIR}/catalog.json"
 protection
 check '[[ "${OUTPUT}" == *"Legacy brewau pin: ${BREWAU_APPDIR}/Paseo.app"* ]]' "doctor checks for live pins on installed app paths"
+chmod +a# 1 'everyone deny delete,writeattr' "${BREWAU_APPDIR}/Paseo.app"
+OUTPUT="$(doctor_app_protection 2>&1)"
+check '[[ "${OUTPUT}" == *"Paseo.app has a legacy pin in a mixed ACL"* && "${OUTPUT}" == *"remove it manually"* ]]' \
+  "doctor gives manual guidance for a mixed ACL"
 chmod -N "${BREWAU_APPDIR}/Paseo.app"
 protection
 check '[[ "${OUTPUT}" != *"Legacy brewau pin"* ]]' "doctor stops reporting the pin after removal"

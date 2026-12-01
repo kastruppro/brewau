@@ -411,7 +411,7 @@ brewau_cache_forbidden_taps() {
 # Prints "token<TAB>path" for every installed app artifact in the output of
 # `brew info --json=v2 --installed --cask`, read from the file $1.
 brewau_cask_app_targets() {
-  local json="$1" casks artifacts i j token target source installed
+  local json="$1" casks artifacts i j token target
   casks="$(plutil -extract casks raw -o - "${json}" 2>/dev/null)" || return 0
   [[ "${casks}" =~ ^[0-9]+$ ]] || return 0
   for ((i = 0; i < casks; i++)); do
@@ -422,15 +422,7 @@ brewau_cask_app_targets() {
       plutil -extract "casks.${i}.artifacts.${j}.app" raw -o - "${json}" >/dev/null 2>&1 || continue
       target="$(plutil -extract "casks.${i}.artifacts.${j}.target" raw -o - "${json}" 2>/dev/null)" || continue
       [[ "${target}" == "${BREWAU_APPDIR}"/*.app && "${target}" != *..* ]] || continue
-      if [[ "${2:-}" == --backup-source ]]; then
-        installed="$(plutil -extract "casks.${i}.installed" raw -expect string -o - "${json}" 2>/dev/null)" || continue
-        source="$(plutil -extract "casks.${i}.artifacts.${j}.app.0" raw -expect string -o - "${json}" 2>/dev/null)" || continue
-        [[ "${token}" =~ ^[[:alnum:]][[:alnum:].+@_-]*$ && "${installed}" =~ ^[[:alnum:]][[:alnum:].,+@:_-]*$ &&
-           "${target}" != *[[:cntrl:]]* && "${source}" == *.app && "${source}" != */* && "${source}" != *[[:cntrl:]]* ]] || continue
-        printf '%s\t%s\t%s\t%s\n' "${token}" "${target}" "${installed}" "${source}"
-      else
-        printf '%s\t%s\n' "${token}" "${target}"
-      fi
+      printf '%s\t%s\n' "${token}" "${target}"
     done
   done
 }
@@ -441,33 +433,6 @@ brewau_cask_apps() {
   while IFS=$'\t' read -r token target; do
     [[ -d "${target}" || -L "${target}" ]] && printf '%s\t%s\n' "${token}" "${target}"
   done < <(brewau_cask_app_targets "$1")
-}
-
-# Homebrew's backup needs the staged source path. Touch only the exact
-# artifact link in the installed version, as the service user.
-brewau_prepare_cask_backups() {
-  local json="$1" tokens="$2" excluded="$3" token app version source room dir link rc=0
-  room="${HOMEBREW_PREFIX_PATH}/Caskroom"
-  while IFS=$'\t' read -r token app version source; do
-    [[ "${tokens}" == '*' ]] || brewau_in_words "${token}" "${tokens}" || continue
-    brewau_in_words "${token}" "${excluded}" && continue
-    dir="${room}/${token}/${version}"
-    link="${dir}/${source}"
-    [[ "${app%/*}" == "${BREWAU_APPDIR}" && ! -L "${app}" ]] || continue
-    if [[ -L "${HOMEBREW_PREFIX_PATH}" || -L "${room}" || -L "${room}/${token}" || -L "${dir}" ]]; then
-      echo "brewau: WARNING: symlink in the cask backup directory ${dir}" >&2
-    elif [[ ! -e "${link}" && ! -L "${link}" ]]; then
-      continue
-    elif [[ -L "${link}" && "$(/usr/bin/readlink -n "${link}" && printf /)" == "${app}/" ]] &&
-      /bin/unlink "${link}"; then
-      continue
-    else
-      echo "brewau: WARNING: could not safely clear the cask backup path ${link}" >&2
-    fi
-    printf '%s\tprotect-failed\n' "${token}"
-    rc=1
-  done < <(brewau_cask_app_targets "${json}" --backup-source)
-  return "${rc}"
 }
 
 # Accept only diagnostics fully explained by EPERM at the operation's app target.
@@ -527,7 +492,7 @@ brewau_cask_app_paths() {
 # --report-reasons <app/operation rows> reports causes and skips only known operations.
 # --only-app <token> <path> applies the same checks to a single catalog entry.
 brewau_protect_apps() {
-  local json="$1" token app locked output reason result=0 report=0 skip=""
+  local json="$1" token app locked output reason operation result=0 report=0 skip=""
   local only_token="" only_app="" matched=0 unpin_only=0
   shift
   if [[ "${1:-}" == --report-reasons ]]; then report=1; skip="$2"; shift 2; fi
@@ -548,17 +513,30 @@ brewau_protect_apps() {
       result=1
       continue
     fi
-    if brewau_app_has_pin "${app}" && ! output="$(brewau_unpin_app "${app}" "$@" 2>&1)"; then
+    if brewau_app_has_pin "${app}"; then
+      if ! output="$(brewau_unpin_app "${app}" "$@" 2>&1)"; then
+        [[ -z "${output}" ]] || printf '%s\n' "${output}" >&2
+        echo "brewau: WARNING: could not remove the legacy pin from ${app}" >&2
+        reason=protect-failed
+        operation=unpin
+        if brewau_app_eperm "${app}" "${output}"; then
+          reason="app-management"
+          if [[ ${unpin_only} == 0 ]] && brewau_app_needs_protection "${app}"; then operation=lock+unpin; fi
+        fi
+        brewau_protection_failure "${token}" "${reason}" "${report}" "${app}" "${operation}"
+        result=1
+        continue
+      fi
       [[ -z "${output}" ]] || printf '%s\n' "${output}" >&2
-      echo "brewau: WARNING: could not remove the legacy pin from ${app}" >&2
-      reason=protect-failed
-      brewau_app_eperm "${app}" "${output}" && reason="app-management"
-      brewau_protection_failure "${token}" "${reason}" "${report}" "${app}" unpin
-      result=1
-      continue
     fi
     [[ ${unpin_only} == 0 ]] || continue
     if brewau_app_needs_protection "${app}"; then
+      if brewau_app_has_pin "${app}"; then
+        echo "brewau: WARNING: ${app} needs protection. Resolve its mixed ACL before upgrading." >&2
+        brewau_protection_failure "${token}" protect-failed "${report}" "${app}" lock
+        result=1
+        continue
+      fi
       if grep -Fxq "${app}"$'\tlock' <<<"${skip}"; then
         brewau_protection_failure "${token}" app-management "${report}" "${app}" lock
         result=1
@@ -646,16 +624,16 @@ brewau_queue_unpins() {
   [[ ! -f "${file}" ]] || next="$(cat "${file}")" || return 1
   count="$(plutil -extract casks raw -expect array -o - "${json}")" || return 1
   while IFS=$'\t' read -r token cause app operation; do
-    [[ "${cause}" == app-management && "${operation}" == unpin ]] && pending_app_path "${app}" || continue
+    [[ "${cause}" == app-management && ( "${operation}" == unpin || "${operation}" == lock+unpin ) ]] && pending_app_path "${app}" || continue
     for ((i=0; i<count; i++)); do
       found="$(plutil -extract "casks.${i}.token" raw -o - "${json}")" || continue
       [[ "${token}" == "${found}" ]] || continue
       version="$(plutil -extract "casks.${i}.installed" raw -expect string -o - "${json}")" || return 1
-      pending_index "${next}" "${token}" "${app}" unpin >/dev/null && break
+      pending_index "${next}" "${token}" "${app}" "${operation}" >/dev/null && break
       if index="$(pending_index "${next}" "${token}" "${app}" pin)"; then
-        next="$(plutil -replace "items.${index}.operation" -string unpin -o - - <<<"${next}")" || return 1
+        next="$(plutil -replace "items.${index}.operation" -string "${operation}" -o - - <<<"${next}")" || return 1
       else
-        item="$(pending_item "${next}" "${token}" "${version}" "${app}" unpin)" || return 1
+        item="$(pending_item "${next}" "${token}" "${version}" "${app}" "${operation}")" || return 1
         index="$(pending_count "${next}")" || return 1
         next="$(plutil -insert "items.${index}" -json "${item}" -o - - <<<"${next}")" || return 1
       fi
@@ -674,22 +652,17 @@ brewau_queue_unpins() {
 # still unprotected or untrusted and returns 1, or returns 2 if the installed
 # casks could not be listed.
 brewau_protect_installed_apps() {
-  local json result=0 report skip="" detailed=0 backups="" backup_report
-  if [[ "${1:-}" == --prepare-upgrade ]]; then backups="$2"; shift 2; fi
+  local json result=0 report skip="" detailed=0
   if [[ "${1:-}" == --report-reasons ]]; then detailed=1; skip="$2"; shift 2; fi
   json="$(mktemp "${BREWAU_TMP}/casks.XXXXXX")" || return 2
   if (brewau_exec_brew info --json=v2 --installed --cask) >"${json}" 2>/dev/null &&
     plutil -extract casks raw -expect array -o /dev/null "${json}" 2>/dev/null; then
     report="$(brewau_protect_apps "${json}" --report-reasons "${skip}" "$@")" || result=1
-    if [[ -n "${backups}" ]]; then
-      backup_report="$(brewau_prepare_cask_backups "${json}" "${backups}" "$(cut -f 1 <<<"${report}")")" || result=1
-      [[ -z "${backup_report}" ]] || report="${report:+${report}$'\n'}${backup_report}"
-    fi
     if [[ -n "${report}" ]]; then
       if [[ ${detailed} == 1 ]]; then
         printf '%s\n' "${report}"
       else
-        if [[ "${report}" == *$'\tunpin'* ]] && ! brewau_queue_unpins "${json}" "${report}"; then
+        if [[ "${report}" == *$'\tunpin'* || "${report}" == *$'\tlock+unpin'* ]] && ! brewau_queue_unpins "${json}" "${report}"; then
           echo "brewau: WARNING: could not queue legacy app pin removal" >&2
         fi
         cut -f 1 <<<"${report}"
@@ -717,23 +690,24 @@ brewau_app_has_pin() {
   [[ ! -L "$1" ]] && brewau_acl "$1" | grep -Fxq "${BREWAU_APP_ACL_SHOWN}"
 }
 
+# A mixed ACL may belong to another administrator or management profile.
+brewau_manual_unpin() {
+  echo "brewau: WARNING: ${1} has a legacy pin in a mixed ACL. An administrator must remove it manually." >&2
+}
+
 # The rest of the arguments are the optional command prefix that gives root.
 brewau_unpin_app() {
-  local app="$1" acl index
+  local app="$1" acl
   shift
   [[ "${app%/*}" == "${BREWAU_APPDIR}" && "${app}" == *.app && -d "${app}" && ! -L "${app}" ]] || return 1
   acl="$(brewau_acl "${app}")" || return 1
-  grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}" || return 0
-  if [[ "${acl}" == "${BREWAU_APP_ACL_SHOWN}" ]]; then
-    "$@" /bin/chmod -h -a "${BREWAU_APP_ACL}" "${app}" || return 1
-  else
-    # Textual -a can subtract delete from a different entry with additional rights.
-    while IFS= read -r index; do
-      "$@" /bin/chmod -h '-a#' "${index}" "${app}" || return 1
-    done < <(awk -v pin="${BREWAU_APP_ACL_SHOWN}" '$0 == pin { print NR - 1 }' <<<"${acl}" | sort -rn)
+  if [[ "${acl}" != "${BREWAU_APP_ACL_SHOWN}" ]]; then
+    if grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}"; then brewau_manual_unpin "${app}"; fi
+    return 0
   fi
+  "$@" /bin/chmod -h -a "${BREWAU_APP_ACL}" "${app}" || return 1
   acl="$(brewau_acl "${app}")" || return 1
-  ! grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}"
+  [[ -z "${acl}" ]]
 }
 
 # Records the signature of every cask app (see brewau_record_app), after
@@ -955,13 +929,15 @@ brewau_lock_path() {
 
 # True if the app is a symlink, or anything in it is owned by someone other
 # than root/_brewau, is group/world-writable, or carries an ACL (which can
-# grant write access). The legacy deny-delete ACL alone grants no write access.
+# grant write access). Deny-only ACLs alongside the legacy pin grant no write access.
 brewau_app_needs_protection() {
   local acl
   [[ -L "$1" ]] && return 0
   [[ -n "$(find "$1" ! -type l \( ! -user root ! -user "${BREWAU_USER}" -o -perm -g+w -o -perm -o+w -o -acl ! -depth 0 \) -print 2>/dev/null | head -1)" ]] && return 0
   acl="$(brewau_acl "$1")"
-  [[ -n "${acl}" && "${acl}" != "${BREWAU_APP_ACL_SHOWN}" ]]
+  [[ -n "${acl}" ]] || return 1
+  ! grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}" ||
+    grep -Eqv '^(group|user):[^[:space:]]+ (inherited )?deny [[:alnum:]_,]+$' <<<"${acl}"
 }
 
 # Prints every string value in plist $1 (ProgramArguments, environment

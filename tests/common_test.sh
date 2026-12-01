@@ -97,52 +97,36 @@ check "no" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
   "the legacy pin alone grants no write access"
 
 # Homebrew's cp -pR preserves the ACL before renaming the backup as the service user.
-HOMEBREW_PREFIX_PATH="${WORK}/homebrew"
-caskroom="${HOMEBREW_PREFIX_PATH}/Caskroom"
-stage="${caskroom}/safe/0.18.0"
-mkdir -p "${stage}/.homebrew-backup-test" "${caskroom}/safe/other"
-ln -s "${safe}" "${stage}/Original.app"
-ln -s "${safe}" "${caskroom}/safe/other/Original.app"
-touch "${stage}/.background.tiff"
+stage="${WORK}/Caskroom/safe/0.18.0"
+mkdir -p "${stage}/.homebrew-backup-test"
 cp -pR "${safe}/." "${stage}/.homebrew-backup-test"
 check "fail" "$(mv -h "${stage}/.homebrew-backup-test" "${stage}/Rename.app" 2>/dev/null && echo ok || echo fail)" \
   "Homebrew's ACL-preserving backup cannot be renamed as the service user"
+chmod -N "${stage}/.homebrew-backup-test"
 chmod +a# 1 "everyone deny delete,writeattr" "${safe}"
+mixed_acl="$(brewau_acl "${safe}")"
+check "yes" "$(brewau_unpin_app "${safe}" false 2>&1 | grep -q 'remove it manually' && echo yes)" \
+  "a mixed ACL is reported without invoking chmod"
+check "${mixed_acl}" "$(brewau_acl "${safe}")" "both mixed entries are unchanged"
+check "no" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
+  "a mixed deny-only ACL grants no write access"
 chmod +a# 2 "everyone allow add_subdirectory" "${safe}"
 check "yes" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
-  "other ACL entries still require protection"
-check "ok" "$(brewau_unpin_app "${safe}" && brewau_unpin_app "${safe}" && echo ok)" "remove the legacy pin idempotently"
-check $'group:everyone deny delete,writeattr\ngroup:everyone allow add_subdirectory' "$(brewau_acl "${safe}")" "unpin preserves other ACL entries"
+  "a mixed ACL that can grant write access still requires protection"
 chmod -N "${safe}"
-
-backup_catalog="${WORK}/backups.json"
-printf '{"casks":[{"token":"safe","installed":"0.18.0","artifacts":[{"app":["Original.app"],"target":"%s"}]}]}' "${safe}" >"${backup_catalog}"
-check "" "$(brewau_prepare_cask_backups "${backup_catalog}" safe '')" "the exact catalog symlink is safe to unlink"
-check "ok" "$(test ! -L "${stage}/Original.app" && test -L "${caskroom}/safe/other/Original.app" &&
-  test -f "${stage}/.background.tiff" && echo ok)" "cleanup touches only the selected version's exact link"
+chmod +a "everyone deny delete" "${safe}"
+check "ok" "$(brewau_unpin_app "${safe}" && brewau_unpin_app "${safe}" && echo ok)" "remove a solitary pin idempotently"
+check "1" "$( (
+  chmod +a 'everyone deny delete' "${safe}"
+  fake_chmod() { /bin/chmod -N "${safe}" && /bin/chmod +a 'everyone deny writeattr' "${safe}"; }
+  brewau_unpin_app "${safe}" fake_chmod; echo "$?"
+) )" "verification fails if the ACL changed but is not empty"
+chmod -N "${safe}"
+check "" "$(brewau_acl "${safe}")" "unpin leaves an empty ACL"
 mkdir "${stage}/.homebrew-backup-retry"
 cp -pR "${safe}/." "${stage}/.homebrew-backup-retry"
-check "ok" "$(mv -h "${stage}/.homebrew-backup-retry" "${stage}/Original.app" && echo ok)" \
-  "same backup and rename succeed after unpin and cleanup"
-check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
-  "a real directory at the backup path is reported"
-check "ok" "$(test -d "${stage}/Original.app" && echo ok)" "a real directory is kept"
-rm -r "${stage}/Original.app/Contents"
-rmdir "${stage}/Original.app"
-for wrong_target in "${safe}"$'\n' "../../../../Applications/Safe.app" "${BREWAU_APPDIR}/Other.app"; do
-  ln -s "${wrong_target}" "${stage}/Original.app"
-  check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
-    "a link with a different target is reported"
-  check "yes" "$(test -L "${stage}/Original.app" && echo yes)" "unmatched link stays in place"
-  rm "${stage}/Original.app"
-done
-ln -s "${safe}" "${stage}/Original.app"
-mv "${stage}" "${WORK}/outside-cask"
-ln -s "${WORK}/outside-cask" "${stage}"
-check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
-  "a symlinked version directory is reported"
-check "yes" "$(test -L "${WORK}/outside-cask/Original.app" && echo yes)" "no cleanup through symlinked ancestors"
-chmod -N "${WORK}/outside-cask/.homebrew-backup-test"
+check "ok" "$(mv -h "${stage}/.homebrew-backup-retry" "${stage}/Rename.app" && echo ok)" \
+  "the same backup rename succeeds after unpin"
 check "yes" "$(brewau_app_needs_protection "${BREWAU_APPDIR}/Link.app" && echo yes || echo no)" \
   "a symlinked app always needs protection"
 

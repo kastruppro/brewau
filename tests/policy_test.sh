@@ -265,6 +265,30 @@ protected deny --cask slack
 protected deny homebrew/cask/slack
 protected deny --greedy
 
+# Help and dry runs must reach Homebrew without running either protection pass.
+readonly_calls="$(
+  brewau_load_config() { :; }
+  audit() { :; }
+  cask_apps_protected() { echo "preflight"; }
+  brewau_protect_installed_apps() { echo "postflight" >&2; }
+  brewau_refresh_completions() { echo "completions"; }
+  brewau_exec_brew() {
+    if brewau_in_words HOMEBREW_NO_AUTO_UPDATE=1 "${BREWAU_PASSTHROUGH_ENV}"; then printf 'read-only '; fi
+    printf 'brew %s\n' "$*"
+  }
+  (run_policy upgrade --cask --dry-run firefox)
+  (run_policy -v upgrade --cask -n firefox)
+  (run_policy reinstall --help firefox)
+  (run_policy upgrade --cask -h firefox)
+  (run_policy upgrade --cask firefox) 2>&1
+)"
+if [[ "${readonly_calls}" == $'read-only brew upgrade --cask --dry-run firefox\nread-only brew -v upgrade --cask -n firefox\nread-only brew reinstall --help firefox\nread-only brew upgrade --cask -h firefox\npreflight\nbrew upgrade --cask firefox\npostflight\ncompletions' ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: help and dry runs must skip app protection and completion writes, got:\n%s\n' "${readonly_calls}"
+fi
+
 # Taps outside the allowlist.
 expect deny tap evil/tap
 expect deny tap acme/tools https://evil.example/tools.git
