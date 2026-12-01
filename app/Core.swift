@@ -11,7 +11,8 @@ enum BrewauLog {
     static let helper = Logger(subsystem: "com.kastruppro.brewau", category: "helper")
 }
 
-/// macOS App Management refuses the daemon's lock and pin on /Applications apps: its grants
+/// macOS App Management refuses the daemon's changes to /Applications apps (its lock, and
+/// removing an older brewau's pin): its grants
 /// are per user, and _brewau's own TCC database cannot be edited. The menu bar app redoes
 /// that protection through the helper instead, so the grant the user gives is the one for
 /// brewau.app itself.
@@ -34,53 +35,88 @@ enum ProtectOutcome: Equatable, Sendable {
     }
 }
 
-/// One app the daemon could not lock or pin, from `state/pending-protection.json`.
-/// `deferred` comes from the run result: the cask's upgrade waits until it is protected.
+/// One app the daemon could not change, from `state/pending-protection.json`: a lock it
+/// could not set, or (`unpin`) the delete-deny ACL an older brewau pinned the app with,
+/// which Homebrew's own upgrade cannot get past and brewau now removes. `deferred` comes
+/// from the run result: the cask's upgrade waits until the helper has done its part.
 struct UnprotectedApp: Equatable, Sendable {
     let token: String
     let version: String
     var deferred = false
+    /// True when brewau's old pin has to be removed. Any other operation (lock, an old
+    /// pin item, an unknown word) is treated as before: the app is to be protected.
+    var unpin = false
     var key: String { "\(token) \(version)" }
 
-    /// The daemon's pending list. Only token and version are used: the helper re-resolves
-    /// the app path from Homebrew itself, so the path in the file is never trusted.
+    /// The daemon's pending list. Only token, version and operation are used: the helper
+    /// re-resolves the app path from Homebrew itself, so the path in the file is never trusted.
     static func decodePending(_ data: Data) -> [UnprotectedApp]? {
         guard data.count <= RunResult.sizeLimit,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return (object["items"] as? [[String: Any]] ?? []).prefix(RunResult.itemLimit).compactMap { row in
             let token = brewauSingleLine(row["token"] as? String ?? "", limit: 200)
             guard !token.isEmpty else { return nil }
-            return UnprotectedApp(token: token, version: brewauSingleLine(row["version"] as? String ?? "", limit: 64))
+            return UnprotectedApp(token: token, version: brewauSingleLine(row["version"] as? String ?? "", limit: 64),
+                                  unpin: row["operation"] as? String == "unpin")
         }
     }
-    /// What is still unprotected: the pending file when it could be read, otherwise what the
-    /// latest results reported. Results mark which of them hold back an upgrade.
+    /// What is still pending: the pending file when it could be read, otherwise what the
+    /// latest results reported. Results mark which of them hold back an upgrade. One app
+    /// can have several items; an unpin among them is what decides its wording.
     static func merge(pending: [UnprotectedApp]?, results: [RunResult]) -> [UnprotectedApp] {
         let reported = results.flatMap(\.unprotected)
         func deferred(_ token: String, _ version: String) -> Bool {
             reported.contains { $0.token == token && $0.version == version && $0.deferred }
         }
-        var seen = Set<String>()
-        let base = pending ?? reported.map { UnprotectedApp(token: $0.token, version: $0.version) }
-        return base.compactMap { app in
-            guard seen.insert(app.key).inserted else { return nil }
-            return UnprotectedApp(token: app.token, version: app.version, deferred: deferred(app.token, app.version))
+        let base = pending ?? reported.map { UnprotectedApp(token: $0.token, version: $0.version, unpin: $0.operation == "unpin") }
+        var merged: [UnprotectedApp] = []
+        for app in base {
+            if let index = merged.firstIndex(where: { $0.key == app.key }) {
+                merged[index].unpin = merged[index].unpin || app.unpin
+            } else {
+                merged.append(UnprotectedApp(token: app.token, version: app.version, deferred: deferred(app.token, app.version), unpin: app.unpin))
+            }
         }
+        return merged
     }
     /// The banner text. `refused` is true once the helper reported that App Management still
-    /// refuses the protection, which only the user's grant for brewau can change.
-    static func danishNotice(_ apps: [UnprotectedApp], refused: Bool, displayName: (UnprotectedApp) -> String) -> String? {
+    /// refuses the change, which only the user's grant for brewau can fix; `running` while
+    /// the helper is at work.
+    static func danishNotice(_ apps: [UnprotectedApp], refused: Bool, running: Bool = false,
+                             displayName: (UnprotectedApp) -> String) -> String? {
         guard !apps.isEmpty else { return nil }
+        let grant = ": slå brewau til under App-administration."
         let sentences = apps.map { app -> String in
             let name = displayName(app)
-            if app.deferred {
-                return refused ? "\(name) \(app.version) venter på at blive beskyttet, før den kan opdateres: slå brewau til under App-administration."
-                               : "\(name) \(app.version) venter på at blive beskyttet, før den kan opdateres."
+            if app.unpin {
+                if running { return "Fjerner brewaus gamle lås fra \(name)…" }
+                if app.deferred { return "\(name) kan ikke opdateres, før brewau har fjernet sin gamle lås" + (refused ? grant : ".") }
+                return refused ? "brewau kunne ikke fjerne sin gamle lås fra \(name)" + grant
+                               : "brewau fjerner sin gamle lås fra \(name)."
             }
-            return refused ? "\(name) er opdateret, men ikke beskyttet: slå brewau til under App-administration."
+            if app.deferred {
+                return "\(name) \(app.version) venter på at blive beskyttet, før den kan opdateres" + (refused ? grant : ".")
+            }
+            return refused ? "\(name) er opdateret, men ikke beskyttet" + grant
                            : "\(name) er opdateret, men endnu ikke beskyttet."
         }
         return sentences.joined(separator: " ")
+    }
+    static func danishTitle(_ apps: [UnprotectedApp]) -> String {
+        !apps.isEmpty && apps.allSatisfy(\.unpin) ? "brewau skal fjerne en gammel lås" : "Apps er ikke beskyttet"
+    }
+    static func danishAction(_ apps: [UnprotectedApp], running: Bool, waiting: Bool, refused: Bool) -> String {
+        let unpinOnly = !apps.isEmpty && apps.allSatisfy(\.unpin)
+        if running { return unpinOnly ? "Fjerner lås…" : "Beskytter…" }
+        if waiting { return "Venter på brewau…" }
+        if refused { return "Prøv igen" }
+        return unpinOnly ? "Fjern lås nu" : "Beskyt nu"
+    }
+    /// Shown on the update row of a cask whose upgrade waits for this app.
+    var danishRowLabel: String { unpin ? "Venter på at brewaus gamle lås fjernes" : "Venter på at blive beskyttet" }
+    /// Title of the one notification once the helper was refused.
+    func danishRefusedTitle(_ name: String) -> String {
+        unpin ? "brewau kunne ikke fjerne sin gamle lås fra \(name)" : "\(name) kunne ikke beskyttes"
     }
 }
 
@@ -369,6 +405,9 @@ struct RunResultItem: Equatable, Sendable {
     var installedVersions: [String] = []
     /// An unprotected cask whose upgrade waits until the app can be protected.
     var deferred = false
+    /// The operation of an unprotected item (`protection` is `<app>\t<operation>`): lock,
+    /// pin or unpin. The path is not kept.
+    var operation = ""
     var isCask: Bool { kind == "cask" }
     /// Casks may be named `tap/user/token`; the catalog knows them by the last component.
     var token: String { String(name.split(separator: "/").last ?? "") }
@@ -439,7 +478,8 @@ struct RunResult: Equatable, Sendable {
                                      reason: field(row["reason"], 32),
                                      installed: row["installed"] is String ? field(row["installed"], 200) : versions.joined(separator: ", "),
                                      installedVersions: versions,
-                                     deferred: row["deferred"] as? Bool ?? false)
+                                     deferred: row["deferred"] as? Bool ?? false,
+                                     operation: field((row["protection"] as? String)?.split(separator: "\t").last.map(String.init), 16))
             }
         }
         result.upgraded = items("upgraded")

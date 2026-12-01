@@ -67,9 +67,9 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
                 let code: Int32 = status == 0 ? 0 : status == 3 ? 3 : 1
                 BrewauLog.agent.notice("protect finished with \(code)")
                 switch code {
-                case 0: print("Apps beskyttet.")
-                case 3: fputs("brewau: macOS App Management afviser stadig beskyttelsen. Slå brewau til under Anonymitet og sikkerhed › App-administration.\n", stderr)
-                default: fputs("brewau: Beskyttelsen mislykkedes. Se upgrade.log.\n", stderr)
+                case 0: print("Færdig.")
+                case 3: fputs("brewau: macOS App Management afviser stadig ændringen. Slå brewau til under Anonymitet og sikkerhed › App-administration.\n", stderr)
+                default: fputs("brewau: Ændringen mislykkedes. Se upgrade.log.\n", stderr)
                 }
                 exit(code)
             case "clear-blocked":

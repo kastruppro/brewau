@@ -92,7 +92,7 @@ struct UpdatePopover: View {
                     }
                     if let unprotected = model.unprotectedMessage {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("Apps er ikke beskyttet", systemImage: "lock.trianglebadge.exclamationmark")
+                            Label(UnprotectedApp.danishTitle(model.unprotected), systemImage: "lock.trianglebadge.exclamationmark")
                                 .font(.system(size: 12, weight: .semibold)).foregroundStyle(.orange)
                             Text(unprotected).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
                             HStack {
@@ -100,7 +100,7 @@ struct UpdatePopover: View {
                                 if model.protectRefused {
                                     Button("Åbn Systemindstillinger…") { model.openAppManagementSettings() }
                                 }
-                                Button(model.protecting ? "Beskytter…" : model.protectWaiting ? "Venter på brewau…" : model.protectRefused ? "Prøv igen" : "Beskyt nu") {
+                                Button(UnprotectedApp.danishAction(model.unprotected, running: model.protecting, waiting: model.protectWaiting, refused: model.protectRefused)) {
                                     Task { await model.protectPending(userInitiated: true) }
                                 }.buttonStyle(.borderedProminent)
                                     .disabled(model.busy || model.protecting || !model.installed)
@@ -119,8 +119,8 @@ struct UpdatePopover: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(model.name(for: update)).font(.system(size: 12, weight: .medium))
                                     if update.blocked { Text("Fastlåst eller udelukket").font(.system(size: 10)).foregroundStyle(.secondary) }
-                                    else if model.deferredProtection(for: update) != nil {
-                                        Text("Venter på at blive beskyttet").font(.system(size: 10)).foregroundStyle(.orange)
+                                    else if let waiting = model.deferredProtection(for: update) {
+                                        Text(waiting.danishRowLabel).font(.system(size: 10)).foregroundStyle(.orange)
                                     }
                                     else if model.appManagementBlock(for: update) != nil {
                                         Text("Blokeret af macOS App Management").font(.system(size: 10)).foregroundStyle(.orange)

@@ -160,6 +160,36 @@ import Darwin
         check(UnprotectedApp.danishNotice([merged[1]], refused: true, displayName: names) == "Parallels 26.2.1 venter på at blive beskyttet, før den kan opdateres: slå brewau til under App-administration.", "Refused, deferred upgrade")
         check(UnprotectedApp.danishNotice([merged[1]], refused: false, displayName: names) == "Parallels 26.2.1 venter på at blive beskyttet, før den kan opdateres.", "Deferred, not yet tried")
 
+        // 0.10.1: brewau no longer pins; an old pin the daemon could not remove is an unpin item.
+        let unpinData = Data(#"{"items":[{"token":"paseo","version":"0.18.0","app":"/Applications/Paseo.app","operation":"unpin","since":"2026-12-01T03:00:00Z"},{"token":"discord","version":"0.0.120","operation":"lock"},{"token":"discord","version":"0.0.120","operation":"unpin"},{"token":"spotify","version":"1.2","operation":"pin"},{"token":"docker-desktop","version":"4.50","operation":"wipe"}]}"#.utf8)
+        let unpinPending = UnprotectedApp.decodePending(unpinData)
+        check(unpinPending?.map(\.unpin) == [true, false, true, false, false], "Only 'unpin' is an unpin; pin, lock and unknown words stay as before")
+        let unpinRun = try RunResult.decode(Data(#"{"status":"ok","reason":"unprotected","job":"upgrade","finished":"2026-12-01T03:00:00Z","unprotected":[{"kind":"cask","name":"paseo","version":"0.18.0","installed":"[\"0.17.4\"]","reason":"app-management","protection":"\/Applications\/Paseo.app\tunpin","deferred":true}]}"#.utf8))
+        check(unpinRun.unprotected.first?.operation == "unpin" && unpinRun.unprotected.first?.deferred == true, "The result's protection field names the operation")
+        let unpinMerged = UnprotectedApp.merge(pending: unpinPending, results: [unpinRun])
+        check(unpinMerged.map(\.token) == ["paseo", "discord", "spotify", "docker-desktop"], "One entry per app and version")
+        check(unpinMerged[0].unpin && unpinMerged[0].deferred && unpinMerged[1].unpin, "An unpin among an app's items decides its wording")
+        check(UnprotectedApp.merge(pending: nil, results: [unpinRun]) == [UnprotectedApp(token: "paseo", version: "0.18.0", deferred: true, unpin: true)], "Without the pending file the result's operation is used")
+        let oldPin = [unpinMerged[0]]
+        check(UnprotectedApp.danishNotice(oldPin, refused: true, displayName: names) == "Paseo kan ikke opdateres, før brewau har fjernet sin gamle lås: slå brewau til under App-administration.", "Refused unpin holding back an upgrade")
+        check(UnprotectedApp.danishNotice(oldPin, refused: false, displayName: names) == "Paseo kan ikke opdateres, før brewau har fjernet sin gamle lås.", "Deferred unpin, not yet tried")
+        check(UnprotectedApp.danishNotice(oldPin, refused: false, running: true, displayName: names) == "Fjerner brewaus gamle lås fra Paseo…", "Unpin while the helper runs")
+        let currentPin = [UnprotectedApp(token: "discord", version: "0.0.120", unpin: true)]
+        check(UnprotectedApp.danishNotice(currentPin, refused: true, displayName: names) == "brewau kunne ikke fjerne sin gamle lås fra Discord: slå brewau til under App-administration.", "Refused unpin of an up-to-date app")
+        check(UnprotectedApp.danishNotice(currentPin, refused: false, displayName: names) == "brewau fjerner sin gamle lås fra Discord.", "Unpin of an up-to-date app, not yet tried")
+        check(UnprotectedApp.danishNotice([merged[0]], refused: false, running: true, displayName: names) == "Paseo er opdateret, men endnu ikke beskyttet.", "Lock items keep their wording while running")
+        check(UnprotectedApp.danishTitle(oldPin) == "brewau skal fjerne en gammel lås" && UnprotectedApp.danishTitle(unpinMerged) == "Apps er ikke beskyttet", "Banner title")
+        check(UnprotectedApp.danishAction(oldPin, running: false, waiting: false, refused: false) == "Fjern lås nu", "Unpin-only button")
+        check(UnprotectedApp.danishAction(oldPin, running: true, waiting: false, refused: false) == "Fjerner lås…", "Unpin-only button while running")
+        check(UnprotectedApp.danishAction(unpinMerged, running: false, waiting: false, refused: false) == "Beskyt nu" && UnprotectedApp.danishAction(unpinMerged, running: true, waiting: false, refused: false) == "Beskytter…", "Mixed queue keeps the protect labels")
+        check(UnprotectedApp.danishAction(oldPin, running: false, waiting: true, refused: true) == "Venter på brewau…" && UnprotectedApp.danishAction(oldPin, running: false, waiting: false, refused: true) == "Prøv igen", "Waiting and retry labels")
+        check(oldPin[0].danishRowLabel == "Venter på at brewaus gamle lås fjernes" && merged[1].danishRowLabel == "Venter på at blive beskyttet", "Update row label")
+        check(oldPin[0].danishRefusedTitle("Paseo") == "brewau kunne ikke fjerne sin gamle lås fra Paseo" && merged[0].danishRefusedTitle("Paseo") == "Paseo kunne ikke beskyttes", "Notification title")
+        var unpinTrigger = ProtectTrigger()
+        check(unpinTrigger.shouldRun(pending: oldPin, finishedRuns: [nil, nil], busy: false), "The automatic trigger runs for unpin items")
+        unpinTrigger.record(ProtectTrigger.key(pending: oldPin, finishedRuns: [nil, nil]), outcome: .refused)
+        check(!unpinTrigger.shouldRun(pending: oldPin, finishedRuns: [nil, nil], busy: false), "and dedupes them like other items")
+
         // Automatic protection: once per state, never while busy, never without items.
         var trigger = ProtectTrigger()
         let finishedAt = [date("2026-11-25T12:00:00Z") as Date?, nil]

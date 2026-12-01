@@ -105,14 +105,14 @@ struct PendingApp: Identifiable {
         brewauSingleLine(apps.first(where: { $0.token == app.token })?.name ?? app.token, limit: 80)
     }
     var unprotectedMessage: String? {
-        UnprotectedApp.danishNotice(unprotected, refused: protectRefused) { self.displayName(for: $0) }
+        UnprotectedApp.danishNotice(unprotected, refused: protectRefused, running: protecting) { self.displayName(for: $0) }
     }
     var finishedRuns: [Date?] { [upgradeResult?.finished, scanResult?.finished] }
     /// An update the daemon holds back until the app can be protected.
     func deferredProtection(for update: PackageUpdate) -> UnprotectedApp? {
         unprotected.first { $0.token == update.token && $0.deferred }
     }
-    /// Locks and pins the pending apps through the helper. Started on launch, after each
+    /// Locks the pending apps and removes old brewau pins through the helper. Started on launch, after each
     /// finished run and from the banner; never while a scan or upgrade runs.
     func protectPending(userInitiated: Bool = false) async {
         guard !protecting, !busy, installed, !unprotected.isEmpty else { return }
@@ -141,7 +141,7 @@ struct PendingApp: Identifiable {
                 protectRefused = true
                 await refresh()
             case .busy: break
-            case .failed: self.error = text.isEmpty ? "Apperne kunne ikke beskyttes (\(code))." : text
+            case .failed: self.error = text.isEmpty ? "brewau kunne ikke gøre apperne færdige (\(code))." : text
             }
         }
     }
@@ -395,8 +395,8 @@ struct PendingApp: Identifiable {
             // Only once the helper itself was refused: until then brewau protects them on its own.
             + (protectRefused ? unprotected : []).map {
                 (RunResultItem(name: $0.token, kind: "cask", version: $0.version, reason: "app-management", installed: ""),
-                 $0.deferred ? "deferred" : "unprotected",
-                 "\(displayName(for: $0)) kunne ikke beskyttes",
+                 $0.unpin ? "unpin" : $0.deferred ? "deferred" : "unprotected",
+                 $0.danishRefusedTitle(displayName(for: $0)),
                  "\(AppManagementGuide.instruction) Åbn brewau for at se, hvad du kan gøre.")
             }
         for (item, prefix, title, body) in notices {

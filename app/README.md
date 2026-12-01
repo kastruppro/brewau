@@ -33,11 +33,14 @@ failed step, so it never hides a failure of its own — a service that would not
 restart, or a failed cleanup or snapshot, is still reported next to the block.
 
 App Management grants are per user, and the daemon runs as `_brewau`, whose own TCC
-database nobody can edit, so macOS refuses its lock and pin on `/Applications` apps
-whatever the user switches on. The daemon then records the app in
+database nobody can edit, so macOS refuses its changes to `/Applications` apps
+whatever the user switches on: the lock, and since 0.10.1 removing the delete-deny ACL
+(`group:everyone deny delete`) that older releases pinned apps with. brewau no longer
+pins apps, because that ACL makes Homebrew's own upgrade fail when it renames its backup
+of the bundle. The daemon then records the app in
 `state/pending-protection.json` and in the result's `unprotected` list instead of
 blocking it: an app protected only after its upgrade counts as upgraded, and one whose
-pre-upgrade lock or pin was refused has its upgrade deferred (`"deferred": true`) until
+pre-upgrade lock or unpin was refused has its upgrade deferred (`"deferred": true`) until
 it is protected. The menu bar app protects them through
 `sudo -n /opt/brewau/libexec/brewau-agent protect` (root, holding the operation lock),
 which runs `brewau-upgrade protect-pending`; that re-validates each app from Homebrew and
@@ -49,7 +52,11 @@ A busy answer (exit 75: a scan, upgrade or self-update holds the lock) is retrie
 **Beskyt nu**, once per state and never during a run. Exit 0 clears the notice; exit 3
 means App Management still refuses, and the notice asks the user to switch on **brewau**
 under Anonymitet og sikkerhed › App-administration (**Åbn Systemindstillinger…**,
-**Prøv igen**). A deferred update shows "Venter på at blive beskyttet"; once a protection
+**Prøv igen**). Items with `"operation": "unpin"` get their own wording: "Fjerner
+brewaus gamle lås fra <App>…" while the helper runs, "<App> kan ikke opdateres, før brewau
+har fjernet sin gamle lås" for a deferred upgrade, and the button reads **Fjern lås nu**
+when only unpins are pending. A deferred update shows "Venter på at blive beskyttet" (or
+"Venter på at brewaus gamle lås fjernes"); once a protection
 the user asked for succeeds, the upgrade starts. A real block (Homebrew's own upgrade
 refused in the daemon) cannot be lifted by a user's grant: its banner says to upgrade the
 app by hand (from the app itself or `brew upgrade --cask <cask>`) or have IT install the
