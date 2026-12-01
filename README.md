@@ -78,10 +78,6 @@ the unified log. To find them, run:
   replaces hard-linked files by copies rather than change the file they share. An app path that
   is a symlink is refused. `--adopt` is refused: it would register an app you own, and can keep
   changing, as a cask.
-- Admins can rename anything in `/Applications`, so a locked app is also pinned in place with an
-  `everyone deny delete` ACL, as macOS does for the folders in your home directory: nobody but
-  root can rename, move or delete it, so it cannot be swapped between brewau's check and the
-  moment brew runs its code. Homebrew (which moves apps as root) is not affected.
 - Locking stops changes; it cannot undo one. So brewau records who signed each app (its Team ID,
   from a certificate Apple issued) when it puts the app in place. When it finds an app that
   someone else could have changed, it locks it, replaces it by a fresh copy (so that files they
@@ -102,10 +98,9 @@ Residual risk, shared with Workbrew:
 - Whoever owned `/opt/homebrew` and the cask apps before brewau took them over is trusted beyond
   what the install check sees: changed bottles in the Cellar, Homebrew's bundled Ruby, and the
   apps as they were at the first install (their signatures become the record).
-- An admin could swap an app before brewau first pins it, or in the moment between Homebrew
-  putting a new version in place and brewau pinning it. The swapped app is then owned by them, so
-  brewau checks its signature before running any of its code: a signed app has to come from the
-  same developer. An admin could still put in an older, genuine version from that developer.
+- An admin can swap an app in `/Applications` between brewau's check and Homebrew running
+  its code. An administrator can already become root. brewau locks apps and checks signatures
+  when it detects they could have been changed; an older genuine version can still be substituted.
 - Everyone in `brewau_users` shares one package set: they can uninstall or untap what others use.
 
 ## Install
@@ -305,7 +300,7 @@ command, enable your terminal in System Settings → Privacy & Security → App 
 
 App Management grants are per user: a grant made in your account does not reach the scheduled
 job running as `_brewau`. Enable **brewau** in System Settings → Privacy & Security → App
-Management. When the daemon cannot lock or pin an app, it records the item in
+Management. When the daemon cannot protect an app or remove an old pin, it records the item in
 `state/pending-protection.json`. If the refusal happens before upgrading, the upgrade is deferred;
 if afterwards, the app is updated but remains unprotected until the menu bar app protects it.
 The app attempts protection automatically and offers “Beskyt nu”. You can also run:

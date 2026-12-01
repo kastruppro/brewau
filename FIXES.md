@@ -54,7 +54,15 @@ All fixed items have tests (`make test`) except where root is needed (noted).
 - [x] Record pending protection, retry it from the menu bar app through the signed agent, and
   ship an app-first PPPC profile and DDM example.
 
+### 0.10.1 fix
+
+- [x] Live use on both of the owner's Macs on 2026-12-01 found that delete-deny app pins
+  prevented cask upgrades. Remove existing pins, defer upgrades until removal, and clean up
+  rollback symlinks left in the Caskroom (e233cbd, 10381a1).
+
 ### Open follow-ups
+
+- Live verify pin removal and cask upgrades after installing 0.10.1.
 
 - Open write handles from before the prefix takeover survive it (pre-existing; see
   [REVIEW-NOTES.md](REVIEW-NOTES.md)). A clean boundary would replace previously writable files

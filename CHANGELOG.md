@@ -4,6 +4,16 @@ All notable changes to brewau. The format follows [Keep a Changelog](https://kee
 and versions follow [Semantic Versioning](https://semver.org/). Details of each finding behind
 0.4.0 are in [FIXES.md](FIXES.md).
 
+## [0.10.1] - 2026-12-01
+
+### Fixed
+
+- Cask upgrades failed with `Permission denied @ rb_file_s_rename` after 0.10.0 because the
+  delete-deny ACL used to pin installed apps prevented Homebrew from renaming them. brewau no
+  longer pins apps and removes existing pins; if App Management refuses the daemon, the menu
+  bar app removes them and the upgrade is deferred until then. Rollback symlinks left in the
+  Caskroom by failed upgrades are cleaned up.
+
 ## [0.10.0] - 2026-11-26
 
 ### Added

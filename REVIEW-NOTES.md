@@ -24,3 +24,12 @@ reported again as new bugs. Add evidence when an entry changes.
   restart instructions during uninstall as brewau bugs. An interrupted uninstall (for example
   App Management refusing a required change) leaves the same stock-Homebrew state and can be
   resumed.
+
+- **Cask apps are no longer pinned with a delete-deny ACL** (owner decision 2026-12-01, 0.10.1).
+  The `group:everyone deny delete` ACL made every Homebrew upgrade of a pinned cask fail
+  (`Permission denied @ rb_file_s_rename` when Homebrew, running as `_brewau`, renames the
+  backed-up bundle in the Caskroom), and the daemon cannot remove it because App Management
+  refuses the ACL change. Without the pin, an administrator could swap a checked app in
+  `/Applications` between brewau's check and Homebrew running its uninstall code. Administrators
+  can already become root, so this does not create new access; the lock step and the signature
+  checks remain. Do not report the missing pin as a new bug.
