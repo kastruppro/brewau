@@ -57,8 +57,9 @@ All fixed items have tests (`make test`) except where root is needed (noted).
 ### 0.10.1 fix
 
 - [x] Live use on both of the owner's Macs on 2026-12-01 found that delete-deny app pins
-  prevented cask upgrades. Remove existing pins, defer upgrades until removal, and clean up
-  rollback symlinks left in the Caskroom (e233cbd, 10381a1).
+  prevented cask upgrades. Remove sole-entry pins and defer upgrades until removal; mixed ACLs
+  are reported for manual handling, and dry runs do not change permissions (e233cbd, 10381a1,
+  3ce2670).
 
 ### Open follow-ups
 

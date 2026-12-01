@@ -8,11 +8,12 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
 
 ### Fixed
 
-- Cask upgrades failed with `Permission denied @ rb_file_s_rename` after 0.10.0 because the
-  delete-deny ACL used to pin installed apps prevented Homebrew from renaming them. brewau no
-  longer pins apps and removes existing pins; if App Management refuses the daemon, the menu
-  bar app removes them and the upgrade is deferred until then. Rollback symlinks left in the
-  Caskroom by failed upgrades are cleaned up.
+- Cask upgrades failed with `Permission denied @ rb_file_s_rename` with Homebrew 7.0.17:
+  its `cp -pR` backup carried brewau's delete-deny ACL, and Homebrew renamed the backup without
+  root. brewau no longer pins apps and removes its old pin when it is the sole ACL entry. If
+  App Management refuses the daemon, the menu bar app removes it and the upgrade is deferred
+  until then. Mixed ACLs are left alone and `brewau doctor` provides manual guidance; dry runs
+  never change permissions.
 
 ## [0.10.0] - 2026-11-26
 

@@ -33,3 +33,10 @@ reported again as new bugs. Add evidence when an entry changes.
   `/Applications` between brewau's check and Homebrew running its uninstall code. Administrators
   can already become root, so this does not create new access; the lock step and the signature
   checks remain. Do not report the missing pin as a new bug.
+
+- **Removing brewau's old pin ACL has a read-to-chmod window** (review of `10381a1`, 2026-12-01).
+  brewau removes `group:everyone deny delete` only when it is the app's sole ACL entry and checks
+  that the ACL is empty afterwards. Between the read and `chmod -a`, only processes that may
+  already change ACLs on `/Applications` apps (administrators, root, MDM agents) could add an
+  entry, and an identical entry an administrator set on purpose cannot be told apart from
+  brewau's old pin. Mixed ACLs are left alone and reported. Do not report this window as new.
