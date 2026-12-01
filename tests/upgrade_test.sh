@@ -55,6 +55,9 @@ brew_run() {
   esac
   return 0
 }
+eval "$(declare -f brewau_protect_installed_apps | sed '1s/brewau_protect_installed_apps/real_protect_installed_apps/')"
+eval "$(declare -f brewau_protect_apps | sed '1s/brewau_protect_apps/real_protect_apps/')"
+eval "$(declare -f protect_pending | sed '1s/protect_pending/real_protect_pending/; s#/usr/bin/sudo#fixture_sudo#g')"
 brewau_protect_installed_apps() {
   echo "protect" >>"${CALLS}"
   local token
@@ -64,7 +67,7 @@ brewau_protect_installed_apps() {
   fi
   if [[ -n "${MOCK_PROTECT_REPORT:-}" ]]; then printf '%s\n' "${MOCK_PROTECT_REPORT}"; return 1; fi
   for token in ${MOCK_UNPROTECTED:-}; do
-    printf '%s\t%s\t%s\tpin\n' "${token}" "${MOCK_PROTECT_REASON:-protect-failed}" "${BREWAU_APPDIR}/Paseo.app"
+    printf '%s\t%s\t%s\tunpin\n' "${token}" "${MOCK_PROTECT_REASON:-protect-failed}" "${BREWAU_APPDIR}/Paseo.app"
   done
   return "${MOCK_PROTECT_RC:-0}"
 }
@@ -397,14 +400,14 @@ check '[[ ${RC} != 0 && "${STATUS}" == upgrade-failed ]]' "later matching wrappe
 for token in tool+ tool.; do
   scenario "mixed report matches punctuation literally"
   MOCK_OUTDATED_CASKS="${token}"
-  MOCK_PROTECT_REPORT="${token}"$'\tapp-management\t/Applications/A.app\tpin\n'"${token}"$'\tprotect-failed\t/Applications/B.app\tlock'
+  MOCK_PROTECT_REPORT="${token}"$'\tapp-management\t/Applications/A.app\tunpin\n'"${token}"$'\tprotect-failed\t/Applications/B.app\tlock'
   run
   check '[[ ${RC} != 0 && "${STATUS}" == protect-failed ]]' "literal punctuation token retains its independent protection failure"
   check '[[ "$(plutil -extract blocked raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == 0 ]]' "same-token mixed failure is never blocked"
 done
 scenario "dot token does not match a different token"
 MOCK_OUTDATED_CASKS='tool. toolx'
-MOCK_PROTECT_REPORT=$'tool.\tapp-management\t/Applications/A.app\tpin\ntoolx\tprotect-failed\t/Applications/B.app\tlock'
+MOCK_PROTECT_REPORT=$'tool.\tapp-management\t/Applications/A.app\tunpin\ntoolx\tprotect-failed\t/Applications/B.app\tlock'
 run
 check '[[ "$(plutil -extract unprotected.0.name raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == tool. ]]' "dot token retains pending protection beside another token failure"
 check '[[ ${RC} != 0 && "${STATUS}" == protect-failed ]]' "other token independent failure is retained"
@@ -437,7 +440,7 @@ check 'called "upgrade --cask paseo" && [[ "$(plutil -extract items raw -o - "${
 
 scenario "legacy Paseo pin block at the installed version"
 MOCK_CATALOG='{"casks":[{"token":"paseo","version":"0.17.4","installed":"0.17.4","artifacts":[]}]}'
-MOCK_PROTECT_REPORT=$'paseo\tapp-management\t/Applications/Paseo.app\tpin'
+MOCK_PROTECT_REPORT=$'paseo\tapp-management\t/Applications/Paseo.app\tunpin'
 printf '%s\n' '{"blocked":[{"reason":"app-management","kind":"cask","protection":"/Applications/Paseo.app\tpin","version":"0.17.4","installed":"[\"0.17.4\"]","name":"paseo"}]}' \
   >"${BREWAU_STATE_DIR}/blocked-casks.json"
 run
@@ -445,7 +448,7 @@ check '[[ ${RC} == 0 && "${STATUS}" == ok && "$(plutil -extract reason raw -o - 
   "$(plutil -extract blocked raw -o - "${BREWAU_STATE_DIR}/blocked-casks.json")" == 0 ]]' "drops the legacy block when no upgrade is available"
 check 'called protect && ! called "upgrade --cask paseo" &&
   [[ "$(plutil -extract items.0.version raw -o - "${PENDING}")" == 0.17.4 &&
-    "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == pin ]]' "attempts pinning and queues the refused operation"
+    "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == unpin ]]' "attempts unpinning and queues the refused operation"
 
 scenario "legacy Homebrew refusal outranks pending protection"
 MOCK_OUTDATED_CASKS=paseo
@@ -454,7 +457,7 @@ printf '{"blocked":[%s],"failed":[{"name":"paseo","version":"2","reason":"app-ma
 MOCK_CASK_FAIL=never
 MOCK_UNPROTECTED=paseo
 MOCK_PROTECT_RC=1
-MOCK_PROTECT_REASON=app-management
+MOCK_PROTECT_REASON="app-management"
 run
 check '[[ "${STATUS}" == blocked && "$(plutil -extract unprotected.0.name raw -o - "${RESULT_FILE}")" == paseo ]] &&
   ! called "upgrade --cask paseo"' "explicit legacy Homebrew refusal is preserved alongside pending protection"
@@ -471,7 +474,7 @@ check '[[ "$(plutil -extract blocked raw -o - "${BREWAU_STATE_DIR}/last-result.j
 
 scenario "post-upgrade protection EPERM uses the installed version"
 MOCK_OUTDATED_CASKS=paseo
-MOCK_POST_PROTECT_REPORT=$'paseo\tapp-management\t/Applications/Paseo.app\tpin'
+MOCK_POST_PROTECT_REPORT=$'paseo\tapp-management\t/Applications/Paseo.app\tlock'
 MOCK_CATALOG='{"casks":[{"token":"paseo","version":"2","installed":"2","artifacts":[]}]}'
 run
 check 'called "upgrade --cask paseo" && [[ ${RC} == 0 && "${STATUS}" == ok &&
@@ -484,7 +487,7 @@ scenario "qualified cask protection defers the matching token"
 MOCK_OUTDATED_CASKS=vendor/tap/paseo
 MOCK_UNPROTECTED=paseo
 MOCK_PROTECT_RC=1
-MOCK_PROTECT_REASON=app-management
+MOCK_PROTECT_REASON="app-management"
 run
 check '! called "upgrade --cask vendor/tap/paseo" && [[ "${STATUS}" == ok &&
   "$(plutil -extract unprotected.0.version raw -o - "${RESULT_FILE}")" == 2 ]]' "qualified name supplies the target version and defers the upgrade"
@@ -493,7 +496,7 @@ scenario "up-to-date installed app is queued"
 MOCK_CATALOG='{"casks":[{"token":"paseo","version":"1","installed":"1","artifacts":[]}]}'
 MOCK_UNPROTECTED=paseo
 MOCK_PROTECT_RC=1
-MOCK_PROTECT_REASON=app-management
+MOCK_PROTECT_REASON="app-management"
 run
 check '[[ ${RC} == 0 && "${STATUS}" == ok &&
   "$(plutil -extract items.0.token raw -o - "${PENDING}")" == paseo ]]' "installed metadata supplies protection for a cask with no update"
@@ -667,7 +670,8 @@ MOCK_CATALOG="$(printf '{"casks":[{"token":"paseo","artifacts":[{"app":[],"targe
   "${BREWAU_APPDIR}" "${BREWAU_APPDIR}" "${BREWAU_APPDIR}")"
 brewau_cache_forbidden_taps() { :; }
 brewau_protect_apps() {
-  [[ "$2 $4 $7 $8" == '--report-reasons --only-app /usr/bin/sudo -n' ]] || return 1
+  [[ "$2 $4" == '--report-reasons --only-app' ]] || return 1
+  [[ "${*:7}" == '/usr/bin/sudo -n' || "${*:7}" == '--unpin-only /usr/bin/sudo -n' ]] || return 1
   local signal
   for signal in INT TERM HUP QUIT PIPE TSTP; do
     [[ "$(trap -p "${signal}")" == "trap -- '' SIG${signal}" ]] || return 1
@@ -675,7 +679,7 @@ brewau_protect_apps() {
   /bin/bash -p -c 'kill -s INT "$$" && kill -s TERM "$$"' || return 1
   echo "protect $5 ${6##*/}" >>"${CALLS}"
   if [[ "$5" == "${MOCK_DENIED_TOKEN:-}" ]]; then
-    printf '%s\tapp-management\t%s\tpin\n' "$5" "$6"
+    printf '%s\tapp-management\t%s\tunpin\n' "$5" "$6"
     return 1
   fi
   [[ "$5" != "${MOCK_PROTECT_FAILED_TOKEN:-}" ]]
@@ -685,7 +689,7 @@ enqueue() {
   [[ -f "${PENDING}" ]] || printf '{"items":[]}' >"${PENDING}"
   next="$(cat "${PENDING}")" || return 1
   count="$(pending_count "${next}")" || return 1
-  item="$(pending_item "${next}" "$1" 1 "${BREWAU_APPDIR}/$2" "${3:-pin}")" || return 1
+  item="$(pending_item "${next}" "$1" 1 "${BREWAU_APPDIR}/$2" "${3:-unpin}")" || return 1
   plutil -insert "items.${count}" -json "${item}" "${PENDING}"
 }
 OUTPUT="$(protect_pending)"
@@ -723,6 +727,68 @@ MOCK_CATALOG='{"casks":[]}'
 OUTPUT="$(protect_pending)"
 RC=$?
 check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 ]]' "an authoritative empty catalog drains obsolete items"
+
+# Exercise the real ACL, queue, and cleanup, stubbing Homebrew and sudo.
+(
+FAIL=0
+scenario "legacy pin refusal must defer before Homebrew backup"
+HOMEBREW_PREFIX_PATH="${WORK}/unpin-homebrew"
+BREWAU_APPDIR="${WORK}/unpin-Applications"
+BREWAU_APP_STATE_DIR="${WORK}/unpin-app-state"
+BREWAU_USER="$(id -un)"
+app="${BREWAU_APPDIR}/Paseo.app"
+stage="${HOMEBREW_PREFIX_PATH}/Caskroom/paseo/1"
+mkdir -p "${app}" "${stage}"
+ln -s "${app}" "${stage}/Paseo.app"
+chmod +a 'everyone deny delete' "${app}"
+MOCK_OUTDATED_CASKS=paseo
+MOCK_CATALOG="$(printf '{"casks":[{"token":"paseo","version":"2","installed":"1","artifacts":[{"app":["Paseo.app"],"target":"%s"}]}]}' "${app}")"
+PENDING="${BREWAU_STATE_DIR}/pending-protection.json"
+brewau_exec_brew() { brew_run "$@"; }
+fixture_sudo() {
+  [[ "$*" == "-n /bin/chmod -h -a everyone deny delete ${app}" ||
+     "$*" == "-n /bin/chmod -h -a# 0 ${app}" ]] || return 1
+  if [[ "${grant:-0}" == 0 ]]; then
+    printf 'chmod: %s: Operation not permitted\n' "${app}" >&2
+    return 1
+  fi
+  shift
+  "$@"
+}
+brewau_protect_installed_apps() { real_protect_installed_apps "$1" "$2" "$3" "$4" fixture_sudo -n; }
+brewau_protect_apps() { real_protect_apps "$@"; }
+run
+check '[[ ${RC} == 0 && "${STATUS}" == ok ]] && ! called "upgrade --cask paseo"' "daemon defers the pinned cask before invoking brew"
+check '[[ "$(plutil -extract unprotected.0.deferred raw -o - "${RESULT_FILE}")" == true &&
+  "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == unpin &&
+  "$(plutil -extract blocked raw -o - "${RESULT_FILE}")" == 0 && -L "${stage}/Paseo.app" ]]' "daemon queues unpin without blocking or removing the backup link"
+rm "${PENDING}"
+real_protect_installed_apps fixture_sudo -n >"${WORK}/terminal-protect-output" 2>/dev/null
+real_protect_installed_apps fixture_sudo -n >/dev/null 2>&1
+check '[[ "$(cat "${WORK}/terminal-protect-output")" == paseo &&
+  "$(plutil -extract items raw -o - "${PENDING}")" == 1 &&
+  "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == unpin ]]' "terminal refusal queues the same operation once and returns the denied token"
+plutil -replace items.0.operation -string pin "${PENDING}"
+OUTPUT="$(real_protect_pending)"
+RC=$?
+check '[[ ${RC} == 3 && "$(plutil -extract items.0.operation raw -o - "${PENDING}")" == unpin ]]' "refused legacy pin is updated to unpin"
+chmod +a 'everyone allow add_subdirectory' "${app}"
+grant=1
+OUTPUT="$(real_protect_pending)"
+RC=$?
+check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 &&
+  "$(brewau_acl "${app}")" == "group:everyone allow add_subdirectory" ]]' "protect-pending unpin removes the legacy ACE alone"
+enqueue paseo Paseo.app pin
+OUTPUT="$(real_protect_pending)"
+RC=$?
+check '[[ ${RC} == 0 && "$(plutil -extract items raw -o - "${PENDING}")" == 0 &&
+  "$(brewau_acl "${app}")" == "group:everyone allow add_subdirectory" ]]' "obsolete pin with no matching ACL disappears without modifying the app"
+chmod -N "${app}"
+run
+check 'called "upgrade --cask paseo" && [[ ${RC} == 0 && ! -L "${stage}/Paseo.app" ]]' "daemon removes the exact leftover link and invokes brew after successful unpin"
+exit "${FAIL}"
+)
+check '[[ $? == 0 ]]' "real shell unpin pipeline regression checks"
 
 # Read both jobs through the CLI consumer, including an old result without errors.
 sed -e "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" -e '/^case "${1:-}" in/,$d' \

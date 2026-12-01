@@ -91,17 +91,58 @@ chmod g+w "${BREWAU_APPDIR}/Safe.app/Contents"
 check "yes" "$(brewau_app_needs_protection "${BREWAU_APPDIR}/Safe.app" && echo yes || echo no)" \
   "a group-writable directory inside the app is detected"
 chmod g-w "${BREWAU_APPDIR}/Safe.app/Contents"
-check "ok" "$(brewau_pin_app "${BREWAU_APPDIR}/Safe.app" && echo ok)" "an app is pinned"
-check "ok" "$(brewau_pin_app "${BREWAU_APPDIR}/Safe.app" && echo ok)" "pinning twice is fine"
-check "group:everyone deny delete" "$(brewau_acl "${BREWAU_APPDIR}/Safe.app")" "with one entry"
-check "fail" "$(mv "${BREWAU_APPDIR}/Safe.app" "${BREWAU_APPDIR}/Moved.app" 2>/dev/null && echo ok || echo fail)" \
-  "which stops it from being renamed"
-check "no" "$(brewau_app_needs_protection "${BREWAU_APPDIR}/Safe.app" && echo yes || echo no)" \
-  "and does not count as an ACL that needs protection"
-chmod +a "everyone allow add_subdirectory" "${BREWAU_APPDIR}/Safe.app"
-check "yes" "$(brewau_app_needs_protection "${BREWAU_APPDIR}/Safe.app" && echo yes || echo no)" \
-  "but any other entry on the app's folder does"
-chmod -N "${BREWAU_APPDIR}/Safe.app"
+safe="${BREWAU_APPDIR}/Safe.app"
+chmod +a "everyone deny delete" "${safe}"
+check "no" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
+  "the legacy pin alone grants no write access"
+
+# Homebrew's cp -pR preserves the ACL before renaming the backup as the service user.
+HOMEBREW_PREFIX_PATH="${WORK}/homebrew"
+caskroom="${HOMEBREW_PREFIX_PATH}/Caskroom"
+stage="${caskroom}/safe/0.18.0"
+mkdir -p "${stage}/.homebrew-backup-test" "${caskroom}/safe/other"
+ln -s "${safe}" "${stage}/Original.app"
+ln -s "${safe}" "${caskroom}/safe/other/Original.app"
+touch "${stage}/.background.tiff"
+cp -pR "${safe}/." "${stage}/.homebrew-backup-test"
+check "fail" "$(mv -h "${stage}/.homebrew-backup-test" "${stage}/Rename.app" 2>/dev/null && echo ok || echo fail)" \
+  "Homebrew's ACL-preserving backup cannot be renamed as the service user"
+chmod +a# 1 "everyone deny delete,writeattr" "${safe}"
+chmod +a# 2 "everyone allow add_subdirectory" "${safe}"
+check "yes" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
+  "other ACL entries still require protection"
+check "ok" "$(brewau_unpin_app "${safe}" && brewau_unpin_app "${safe}" && echo ok)" "remove the legacy pin idempotently"
+check $'group:everyone deny delete,writeattr\ngroup:everyone allow add_subdirectory' "$(brewau_acl "${safe}")" "unpin preserves other ACL entries"
+chmod -N "${safe}"
+
+backup_catalog="${WORK}/backups.json"
+printf '{"casks":[{"token":"safe","installed":"0.18.0","artifacts":[{"app":["Original.app"],"target":"%s"}]}]}' "${safe}" >"${backup_catalog}"
+check "" "$(brewau_prepare_cask_backups "${backup_catalog}" safe '')" "the exact catalog symlink is safe to unlink"
+check "ok" "$(test ! -L "${stage}/Original.app" && test -L "${caskroom}/safe/other/Original.app" &&
+  test -f "${stage}/.background.tiff" && echo ok)" "cleanup touches only the selected version's exact link"
+mkdir "${stage}/.homebrew-backup-retry"
+cp -pR "${safe}/." "${stage}/.homebrew-backup-retry"
+check "ok" "$(mv -h "${stage}/.homebrew-backup-retry" "${stage}/Original.app" && echo ok)" \
+  "same backup and rename succeed after unpin and cleanup"
+check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
+  "a real directory at the backup path is reported"
+check "ok" "$(test -d "${stage}/Original.app" && echo ok)" "a real directory is kept"
+rm -r "${stage}/Original.app/Contents"
+rmdir "${stage}/Original.app"
+for wrong_target in "${safe}"$'\n' "../../../../Applications/Safe.app" "${BREWAU_APPDIR}/Other.app"; do
+  ln -s "${wrong_target}" "${stage}/Original.app"
+  check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
+    "a link with a different target is reported"
+  check "yes" "$(test -L "${stage}/Original.app" && echo yes)" "unmatched link stays in place"
+  rm "${stage}/Original.app"
+done
+ln -s "${safe}" "${stage}/Original.app"
+mv "${stage}" "${WORK}/outside-cask"
+ln -s "${WORK}/outside-cask" "${stage}"
+check $'safe\tprotect-failed' "$(brewau_prepare_cask_backups "${backup_catalog}" safe '' 2>/dev/null)" \
+  "a symlinked version directory is reported"
+check "yes" "$(test -L "${WORK}/outside-cask/Original.app" && echo yes)" "no cleanup through symlinked ancestors"
+chmod -N "${WORK}/outside-cask/.homebrew-backup-test"
 check "yes" "$(brewau_app_needs_protection "${BREWAU_APPDIR}/Link.app" && echo yes || echo no)" \
   "a symlinked app always needs protection"
 
@@ -206,25 +247,27 @@ for diagnostic in \
   check yes "$(brewau_app_eperm "${BREWAU_APPDIR}/Native.app" "${diagnostic}" && echo yes)" "native chmod/chown/xattr EPERM targets the app"
   check no "$(brewau_app_eperm "${BREWAU_APPDIR}/Other.app" "${diagnostic}" || echo no)" "native denial on another target is not attributed to this app"
 done
+mkdir -p "${BREWAU_APPDIR}/Native.app" "${BREWAU_APPDIR}/Paseo.app"
 got="$(
   brewau_cask_apps() { printf 'paseo\t%s/Native.app\n' "${BREWAU_APPDIR}"; }
   brewau_app_untrusted() { return 1; }
   brewau_app_needs_protection() { return 1; }
-  brewau_acl() { :; }
+  brewau_acl() { printf '%s\n' "${BREWAU_APP_ACL_SHOWN}"; }
   denied_chmod() { echo "chmod: Failed to set ACL on file '${BREWAU_APPDIR}/Native.app': Operation not permitted" >&2; return 1; }
   brewau_protect_apps unused --report-reasons '' denied_chmod 2>/dev/null
 )"
-check "paseo"$'\tapp-management' "$(cut -f1,2 <<<"${got}")" "real chmod ACL denial becomes an app-management pin block"
+check "paseo"$'\tapp-management' "$(cut -f1,2 <<<"${got}")" "real chmod ACL denial becomes an App Management unpin refusal"
 
 # Reason reporting is opt-in; policy callers keep the plain-token contract.
-for stage in lock pin; do
+for stage in lock unpin; do
   for error in 'Operation not permitted' 'Permission denied'; do
     got="$(
       brewau_cask_apps() { printf 'paseo\t%s/Paseo.app\n' "${BREWAU_APPDIR}"; }
       brewau_app_untrusted() { return 1; }
       brewau_app_needs_protection() { [[ "${stage}" == lock ]]; }
       brewau_lock_app() { echo "mv: $1: ${error}" >&2; return 1; }
-      brewau_acl() { :; }
+      brewau_app_has_pin() { [[ "${stage}" == unpin ]]; }
+      brewau_acl() { printf '%s\n' "${BREWAU_APP_ACL_SHOWN}"; }
       root_command() { echo "chmod: ${BREWAU_APPDIR}/Paseo.app: ${error}" >&2; return 1; }
       if [[ "${stage}" == lock ]]; then
         brewau_protect_apps unused --report-reasons '' 2>/dev/null
@@ -252,36 +295,26 @@ for trust_case in untrusted symlink multi; do
     [[ "${trust_case}" != symlink ]] || ln -s One.app "${fixture_app}"
     brewau_cask_apps() { printf 'paseo\t%s\n' "${fixture_app}"; [[ "${trust_case}" != multi ]] || printf 'paseo\t%s\n' "${other}"; }
     brewau_app_untrusted() { [[ "${trust_case}" == untrusted ]]; }
-    brewau_app_needs_protection() { return 1; }
-    brewau_pin_app() { echo "pinned $1" >>"${WORK}/protected-artifacts"; }
-    brewau_protect_apps unused --report-reasons "${fixture_app}"$'\tpin' 2>"${WORK}/standing-${trust_case}"
+    brewau_app_needs_protection() { [[ "$1" != "${other}" ]]; }
+    brewau_app_has_pin() { [[ "$1" == "${other}" ]]; }
+    brewau_unpin_app() { echo "unpinned $1" >>"${WORK}/protected-artifacts"; }
+    brewau_protect_apps unused --report-reasons "${fixture_app}"$'\tlock' 2>"${WORK}/standing-${trust_case}"
   )"
   if [[ "${trust_case}" == multi ]]; then
-    check "paseo"$'\tapp-management' "$(cut -f1,2 <<<"${got}")" "standing pin block is retained"
-    check yes "$(grep -q 'pinned .*Other.app' "${WORK}/protected-artifacts" && echo yes)" "other app artifact still gets protected"
+    check "paseo"$'\tapp-management' "$(cut -f1,2 <<<"${got}")" "standing lock refusal is retained"
+    check yes "$(grep -q 'unpinned .*Other.app' "${WORK}/protected-artifacts" && echo yes)" "other app artifact still gets unpinned"
   else
-    check "paseo"$'\tprotect-failed' "$(cut -f1,2 <<<"${got}")" "standing block never bypasses ${trust_case} checks"
+    check "paseo"$'\tprotect-failed' "$(cut -f1,2 <<<"${got}")" "standing refusal never bypasses ${trust_case} checks"
   fi
 done
-got="$(
-  fixture_app="${BREWAU_APPDIR}/NewlyWritable.app"
-  brewau_cask_apps() { printf 'paseo\t%s\n' "${fixture_app}"; }
-  brewau_app_untrusted() { return 1; }
-  brewau_app_needs_protection() { [[ ! -e "${WORK}/relocked" ]]; }
-  brewau_app_trusted() { return 0; }
-  brewau_lock_app() { touch "${WORK}/relocked"; }
-  brewau_pin_app() { echo 'must not retry blocked pin'; return 1; }
-  brewau_protect_apps unused --report-reasons "${fixture_app}"$'\tpin' 2>/dev/null
-)"
-check yes "$(test -f "${WORK}/relocked" && echo yes)" "standing pin block does not skip new lock work"
-check "paseo"$'\tapp-management' "$(cut -f1,2 <<<"${got}")" "only the previously blocked pin is skipped"
-for stage in lock pin; do
+for stage in lock unpin; do
   got="$(
     brewau_cask_apps() { printf 'paseo\t%s/Paseo.app\n' "${BREWAU_APPDIR}"; }
     brewau_app_untrusted() { return 1; }
     brewau_app_needs_protection() { [[ "${stage}" == lock ]]; }
+    brewau_app_has_pin() { [[ "${stage}" == unpin ]]; }
     brewau_lock_app() { printf 'mv: %s: Operation not permitted\ncp: /tmp/unrelated: Input/output error\n' "$1" >&2; return 1; }
-    brewau_pin_app() { printf 'chmod: %s: Operation not permitted\nchmod: /tmp/unrelated: Permission denied\n' "$1" >&2; return 1; }
+    brewau_unpin_app() { printf 'chmod: %s: Operation not permitted\nchmod: /tmp/unrelated: Permission denied\n' "$1" >&2; return 1; }
     brewau_protect_apps unused --report-reasons '' 2>/dev/null
   )"
   check "paseo"$'\tprotect-failed' "$(cut -f1,2 <<<"${got}")" "${stage} mixed diagnostics remain real failures"
@@ -318,13 +351,11 @@ EOF
 check "signed" "$(brewau_protect_apps "${WORK}/signed.json" 2>/dev/null)" "an untrusted app's cask is reported though the app is locked"
 rm -f "${STATE}.untrusted"
 check "" "$(brewau_protect_apps "${WORK}/signed.json" 2>/dev/null)" "a trusted, locked app is not"
-check "group:everyone deny delete" "$(brewau_acl "${APP}")" "and is pinned in place"
+check "" "$(brewau_acl "${APP}")" "and acquires no pin ACL"
 printf '{"casks": [{"token": "link", "artifacts": [{"app": ["Link.app"], "target": "%s"}]}]}\n' \
   "${BREWAU_APPDIR}/Link.app" >"${WORK}/link.json"
 check "link" "$(brewau_protect_apps "${WORK}/link.json" 2>/dev/null)" "a symlinked app's cask is reported"
 # Locked, but the fresh copy failed: files someone held open may still be its.
-# Root, which locks apps, is not bound by the pin; this test user is.
-chmod -N "${APP}"
 chmod g+w "${APP}/Contents"
 ditto() { return 1; }
 check "signed" "$(brewau_protect_apps "${WORK}/signed.json" 2>/dev/null)" "an app that was locked but could not be copied is reported"

@@ -85,7 +85,7 @@ BREWAU_FORBIDDEN_TAPS_CACHED=0
 # NAME=value pairs brewau_exec_brew passes on (set by the policy).
 BREWAU_PASSTHROUGH_ENV=""
 
-# The one ACL entry a cask app's own folder may carry (see brewau_pin_app),
+# The legacy ACL entry brewau removes from cask apps (see brewau_unpin_app),
 # and how `ls -le` shows it.
 BREWAU_APP_ACL="everyone deny delete"
 BREWAU_APP_ACL_SHOWN="group:everyone deny delete"
@@ -411,7 +411,7 @@ brewau_cache_forbidden_taps() {
 # Prints "token<TAB>path" for every installed app artifact in the output of
 # `brew info --json=v2 --installed --cask`, read from the file $1.
 brewau_cask_app_targets() {
-  local json="$1" casks artifacts i j token target
+  local json="$1" casks artifacts i j token target source installed
   casks="$(plutil -extract casks raw -o - "${json}" 2>/dev/null)" || return 0
   [[ "${casks}" =~ ^[0-9]+$ ]] || return 0
   for ((i = 0; i < casks; i++)); do
@@ -422,7 +422,15 @@ brewau_cask_app_targets() {
       plutil -extract "casks.${i}.artifacts.${j}.app" raw -o - "${json}" >/dev/null 2>&1 || continue
       target="$(plutil -extract "casks.${i}.artifacts.${j}.target" raw -o - "${json}" 2>/dev/null)" || continue
       [[ "${target}" == "${BREWAU_APPDIR}"/*.app && "${target}" != *..* ]] || continue
-      printf '%s\t%s\n' "${token}" "${target}"
+      if [[ "${2:-}" == --backup-source ]]; then
+        installed="$(plutil -extract "casks.${i}.installed" raw -expect string -o - "${json}" 2>/dev/null)" || continue
+        source="$(plutil -extract "casks.${i}.artifacts.${j}.app.0" raw -expect string -o - "${json}" 2>/dev/null)" || continue
+        [[ "${token}" =~ ^[[:alnum:]][[:alnum:].+@_-]*$ && "${installed}" =~ ^[[:alnum:]][[:alnum:].,+@:_-]*$ &&
+           "${target}" != *[[:cntrl:]]* && "${source}" == *.app && "${source}" != */* && "${source}" != *[[:cntrl:]]* ]] || continue
+        printf '%s\t%s\t%s\t%s\n' "${token}" "${target}" "${installed}" "${source}"
+      else
+        printf '%s\t%s\n' "${token}" "${target}"
+      fi
     done
   done
 }
@@ -433,6 +441,33 @@ brewau_cask_apps() {
   while IFS=$'\t' read -r token target; do
     [[ -d "${target}" || -L "${target}" ]] && printf '%s\t%s\n' "${token}" "${target}"
   done < <(brewau_cask_app_targets "$1")
+}
+
+# Homebrew's backup needs the staged source path. Touch only the exact
+# artifact link in the installed version, as the service user.
+brewau_prepare_cask_backups() {
+  local json="$1" tokens="$2" excluded="$3" token app version source room dir link rc=0
+  room="${HOMEBREW_PREFIX_PATH}/Caskroom"
+  while IFS=$'\t' read -r token app version source; do
+    [[ "${tokens}" == '*' ]] || brewau_in_words "${token}" "${tokens}" || continue
+    brewau_in_words "${token}" "${excluded}" && continue
+    dir="${room}/${token}/${version}"
+    link="${dir}/${source}"
+    [[ "${app%/*}" == "${BREWAU_APPDIR}" && ! -L "${app}" ]] || continue
+    if [[ -L "${HOMEBREW_PREFIX_PATH}" || -L "${room}" || -L "${room}/${token}" || -L "${dir}" ]]; then
+      echo "brewau: WARNING: symlink in the cask backup directory ${dir}" >&2
+    elif [[ ! -e "${link}" && ! -L "${link}" ]]; then
+      continue
+    elif [[ -L "${link}" && "$(/usr/bin/readlink -n "${link}" && printf /)" == "${app}/" ]] &&
+      /bin/unlink "${link}"; then
+      continue
+    else
+      echo "brewau: WARNING: could not safely clear the cask backup path ${link}" >&2
+    fi
+    printf '%s\tprotect-failed\n' "${token}"
+    rc=1
+  done < <(brewau_cask_app_targets "${json}" --backup-source)
+  return "${rc}"
 }
 
 # Accept only diagnostics fully explained by EPERM at the operation's app target.
@@ -481,10 +516,10 @@ brewau_cask_app_paths() {
   brewau_cask_apps "$1" | cut -f 2-
 }
 
-# Makes cask-installed apps unwritable by users and pins them in place. Cask
+# Makes cask-installed apps unwritable by users and removes old pins. Cask
 # upgrade and uninstall steps can run code from inside the app (e.g.
 # `uninstall script:`) as _brewau, and so as root; an app its user can write
-# to, or an admin can swap, would let them plant that code. Apps that update
+# to would let them plant that code. Apps that update
 # themselves as the user lose that ability.
 # $1 is the JSON file; the rest is an optional command prefix that gives root
 # (e.g. sudo -n). Prints the tokens of casks whose apps are still unprotected
@@ -493,10 +528,11 @@ brewau_cask_app_paths() {
 # --only-app <token> <path> applies the same checks to a single catalog entry.
 brewau_protect_apps() {
   local json="$1" token app locked output reason result=0 report=0 skip=""
-  local only_token="" only_app="" matched=0
+  local only_token="" only_app="" matched=0 unpin_only=0
   shift
   if [[ "${1:-}" == --report-reasons ]]; then report=1; skip="$2"; shift 2; fi
   if [[ "${1:-}" == --only-app ]]; then only_token="$2"; only_app="$3"; shift 3; fi
+  if [[ "${1:-}" == --unpin-only ]]; then unpin_only=1; shift; fi
   while IFS=$'\t' read -r token app; do
     if [[ -n "${only_token}" && ( "${token}" != "${only_token}" || "${app}" != "${only_app}" ) ]]; then continue; fi
     matched=1
@@ -512,6 +548,16 @@ brewau_protect_apps() {
       result=1
       continue
     fi
+    if brewau_app_has_pin "${app}" && ! output="$(brewau_unpin_app "${app}" "$@" 2>&1)"; then
+      [[ -z "${output}" ]] || printf '%s\n' "${output}" >&2
+      echo "brewau: WARNING: could not remove the legacy pin from ${app}" >&2
+      reason=protect-failed
+      brewau_app_eperm "${app}" "${output}" && reason="app-management"
+      brewau_protection_failure "${token}" "${reason}" "${report}" "${app}" unpin
+      result=1
+      continue
+    fi
+    [[ ${unpin_only} == 0 ]] || continue
     if brewau_app_needs_protection "${app}"; then
       if grep -Fxq "${app}"$'\tlock' <<<"${skip}"; then
         brewau_protection_failure "${token}" app-management "${report}" "${app}" lock
@@ -548,22 +594,78 @@ brewau_protect_apps() {
         continue
       fi
     fi
-    if grep -Fxq "${app}"$'\tpin' <<<"${skip}"; then
-      brewau_protection_failure "${token}" app-management "${report}" "${app}" pin
-      result=1
-      continue
-    fi
-    if ! output="$(brewau_pin_app "${app}" "$@" 2>&1)"; then
-      [[ -z "${output}" ]] || printf '%s\n' "${output}" >&2
-      echo "brewau: WARNING: could not pin ${app} in place" >&2
-      reason=protect-failed
-      brewau_app_eperm "${app}" "${output}" && reason="app-management"
-      brewau_protection_failure "${token}" "${reason}" "${report}" "${app}" pin
-      result=1
-    fi
   done < <(brewau_cask_apps "${json}")
   [[ -z "${only_token}" || ${matched} == 1 ]] || return 1
   return "${result}"
+}
+
+# Only direct app bundles in /Applications are eligible for the privileged retry.
+pending_app_path() {
+  [[ "$1" == "${BREWAU_APPDIR}"/*.app && "${1%/*}" == "${BREWAU_APPDIR}" &&
+     "$1" != *..* && "$1" != *[[:cntrl:]]* ]]
+}
+
+pending_count() {
+  plutil -extract items raw -expect array -o - - <<<"$1"
+}
+
+pending_index() {
+  local old="$1" token="$2" app="$3" operation="$4" count i
+  count="$(pending_count "${old}" 2>/dev/null)" || count=0
+  for ((i=0; i<count; i++)); do
+    [[ "$(plutil -extract "items.${i}.token" raw -o - - <<<"${old}" 2>/dev/null)" == "${token}" &&
+       "$(plutil -extract "items.${i}.app" raw -o - - <<<"${old}" 2>/dev/null)" == "${app}" &&
+       "$(plutil -extract "items.${i}.operation" raw -o - - <<<"${old}" 2>/dev/null)" == "${operation}" ]] || continue
+    printf '%s\n' "${i}"
+    return
+  done
+  return 1
+}
+
+# Keep the first observation of an unresolved token/app/operation.
+pending_item() {
+  local old="$1" token="$2" version="$3" app="$4" operation="$5" since="" i item
+  if i="$(pending_index "${old}" "${token}" "${app}" "${operation}")"; then
+    since="$(plutil -extract "items.${i}.since" raw -expect string -o - - <<<"${old}" 2>/dev/null)" || since=""
+  fi
+  [[ -n "${since}" ]] || since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  item="$(plutil -replace token -string "${token}" -o - - <<<'{"token":""}')" || return 1
+  item="$(plutil -insert version -string "${version}" -o - - <<<"${item}")" || return 1
+  item="$(plutil -insert app -string "${app}" -o - - <<<"${item}")" || return 1
+  item="$(plutil -insert operation -string "${operation}" -o - - <<<"${item}")" || return 1
+  item="$(plutil -insert since -string "${since}" -o - - <<<"${item}")" || return 1
+  plutil -convert json -o - - <<<"${item}"
+}
+
+# The terminal policy holds the same operation lock as the scheduled job.
+# Merge its unpin refusals without replacing unrelated queued work.
+brewau_queue_unpins() {
+  local json="$1" report="$2" file="${BREWAU_STATE_DIR}/pending-protection.json" next='{"items":[]}'
+  local token cause app operation count i found version item index changed=0
+  [[ ! -L "${file}" && ( ! -e "${file}" || -f "${file}" ) ]] || return 1
+  [[ ! -f "${file}" ]] || next="$(cat "${file}")" || return 1
+  count="$(plutil -extract casks raw -expect array -o - "${json}")" || return 1
+  while IFS=$'\t' read -r token cause app operation; do
+    [[ "${cause}" == app-management && "${operation}" == unpin ]] && pending_app_path "${app}" || continue
+    for ((i=0; i<count; i++)); do
+      found="$(plutil -extract "casks.${i}.token" raw -o - "${json}")" || continue
+      [[ "${token}" == "${found}" ]] || continue
+      version="$(plutil -extract "casks.${i}.installed" raw -expect string -o - "${json}")" || return 1
+      pending_index "${next}" "${token}" "${app}" unpin >/dev/null && break
+      if index="$(pending_index "${next}" "${token}" "${app}" pin)"; then
+        next="$(plutil -replace "items.${index}.operation" -string unpin -o - - <<<"${next}")" || return 1
+      else
+        item="$(pending_item "${next}" "${token}" "${version}" "${app}" unpin)" || return 1
+        index="$(pending_count "${next}")" || return 1
+        next="$(plutil -insert "items.${index}" -json "${item}" -o - - <<<"${next}")" || return 1
+      fi
+      changed=1
+      break
+    done
+  done <<<"${report}"
+  [[ ${changed} == 1 ]] || return 0
+  next="$(plutil -convert json -o - - <<<"${next}")" || return 1
+  brewau_write_state "${file}" "${next}"
 }
 
 # Protects every installed cask app (see brewau_protect_apps) and records the
@@ -572,12 +674,27 @@ brewau_protect_apps() {
 # still unprotected or untrusted and returns 1, or returns 2 if the installed
 # casks could not be listed.
 brewau_protect_installed_apps() {
-  local json result=0 report_args=()
-  if [[ "${1:-}" == --report-reasons ]]; then report_args=("$1" "$2"); shift 2; fi
+  local json result=0 report skip="" detailed=0 backups="" backup_report
+  if [[ "${1:-}" == --prepare-upgrade ]]; then backups="$2"; shift 2; fi
+  if [[ "${1:-}" == --report-reasons ]]; then detailed=1; skip="$2"; shift 2; fi
   json="$(mktemp "${BREWAU_TMP}/casks.XXXXXX")" || return 2
   if (brewau_exec_brew info --json=v2 --installed --cask) >"${json}" 2>/dev/null &&
     plutil -extract casks raw -expect array -o /dev/null "${json}" 2>/dev/null; then
-    brewau_protect_apps "${json}" ${report_args[@]+"${report_args[@]}"} "$@" || result=1
+    report="$(brewau_protect_apps "${json}" --report-reasons "${skip}" "$@")" || result=1
+    if [[ -n "${backups}" ]]; then
+      backup_report="$(brewau_prepare_cask_backups "${json}" "${backups}" "$(cut -f 1 <<<"${report}")")" || result=1
+      [[ -z "${backup_report}" ]] || report="${report:+${report}$'\n'}${backup_report}"
+    fi
+    if [[ -n "${report}" ]]; then
+      if [[ ${detailed} == 1 ]]; then
+        printf '%s\n' "${report}"
+      else
+        if [[ "${report}" == *$'\tunpin'* ]] && ! brewau_queue_unpins "${json}" "${report}"; then
+          echo "brewau: WARNING: could not queue legacy app pin removal" >&2
+        fi
+        cut -f 1 <<<"${report}"
+      fi
+    fi
     brewau_record_apps "${json}"
   else
     echo "brewau: WARNING: could not list installed casks to protect their apps" >&2
@@ -589,21 +706,34 @@ brewau_protect_installed_apps() {
 
 # Prints the ACL entries of $1 as `ls -le` shows them, without their numbers.
 brewau_acl() {
-  ls -lde "$1" 2>/dev/null | sed -n 's/^ [0-9][0-9]*: //p'
+  local listing
+  listing="$(ls -lde "$1" 2>/dev/null)" || return 1
+  sed -n 's/^ [0-9][0-9]*: //p' <<<"${listing}"
 }
 
-# Admins can rename anything in BREWAU_APPDIR, so they could swap a checked
-# app for their own between brewau's check and the moment brew runs its code.
-# Like the folders in a home directory, a pinned app denies deletion, which
-# includes renaming, to everyone. Root, which Homebrew and brewau use to move
-# apps, is not bound by ACLs, and Homebrew removes ACLs that get in its way.
+# Homebrew copies the app ACL onto its staged backup and renames the backup
+# as _brewau. The old deny-delete entry also denies that rename.
+brewau_app_has_pin() {
+  [[ ! -L "$1" ]] && brewau_acl "$1" | grep -Fxq "${BREWAU_APP_ACL_SHOWN}"
+}
+
 # The rest of the arguments are the optional command prefix that gives root.
-brewau_pin_app() {
-  local app="$1"
+brewau_unpin_app() {
+  local app="$1" acl index
   shift
-  [[ "$(brewau_acl "${app}")" == "${BREWAU_APP_ACL_SHOWN}" ]] && return 0
-  "$@" /bin/chmod -h +a "${BREWAU_APP_ACL}" "${app}" &&
-    [[ "$(brewau_acl "${app}")" == "${BREWAU_APP_ACL_SHOWN}" ]]
+  [[ "${app%/*}" == "${BREWAU_APPDIR}" && "${app}" == *.app && -d "${app}" && ! -L "${app}" ]] || return 1
+  acl="$(brewau_acl "${app}")" || return 1
+  grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}" || return 0
+  if [[ "${acl}" == "${BREWAU_APP_ACL_SHOWN}" ]]; then
+    "$@" /bin/chmod -h -a "${BREWAU_APP_ACL}" "${app}" || return 1
+  else
+    # Textual -a can subtract delete from a different entry with additional rights.
+    while IFS= read -r index; do
+      "$@" /bin/chmod -h '-a#' "${index}" "${app}" || return 1
+    done < <(awk -v pin="${BREWAU_APP_ACL_SHOWN}" '$0 == pin { print NR - 1 }' <<<"${acl}" | sort -rn)
+  fi
+  acl="$(brewau_acl "${app}")" || return 1
+  ! grep -Fxq "${BREWAU_APP_ACL_SHOWN}" <<<"${acl}"
 }
 
 # Records the signature of every cask app (see brewau_record_app), after
@@ -825,7 +955,7 @@ brewau_lock_path() {
 
 # True if the app is a symlink, or anything in it is owned by someone other
 # than root/_brewau, is group/world-writable, or carries an ACL (which can
-# grant write access); the app's own folder only brewau's (see brewau_pin_app).
+# grant write access). The legacy deny-delete ACL alone grants no write access.
 brewau_app_needs_protection() {
   local acl
   [[ -L "$1" ]] && return 0

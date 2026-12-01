@@ -231,8 +231,13 @@ doctor_sudoers() {
 }
 
 doctor_app_protection() {
-  local file array count i reason name seen=$'\n' protection_failed=0 named_failure=0
+  local file array count i reason name app seen=$'\n' protection_failed=0 named_failure=0
   pending_protection_guidance
+  while IFS= read -r app; do
+    if brewau_app_has_pin "${app}"; then
+      echo "  - Legacy brewau pin: ${app}. Run brewau run to try removing it."
+    fi
+  done < <(brewau_cask_app_paths "${BREWAU_STATE_DIR}/catalog.json")
   for file in "${BREWAU_STATE_DIR}/last-result.json" "${BREWAU_STATE_DIR}/blocked-casks.json"; do
     [[ -e "${file}" ]] || continue
     if ! plutil -convert xml1 -o /dev/null "${file}" >/dev/null 2>&1; then

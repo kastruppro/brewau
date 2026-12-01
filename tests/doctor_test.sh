@@ -91,6 +91,17 @@ echo "{broken" >"${BREWAU_STATE_DIR}/last-result.json"
 protection
 check '[[ "${OUTPUT}" == *"cannot read app protection state"* && "${OUTPUT}" != *Docker.app* ]]' "invalid state warns without historical log fallback"
 
+BREWAU_APPDIR="${WORK}/Applications"
+mkdir -p "${BREWAU_APPDIR}/Paseo.app"
+chmod +a 'everyone deny delete' "${BREWAU_APPDIR}/Paseo.app"
+printf '{"casks":[{"token":"paseo","artifacts":[{"app":["Paseo.app"],"target":"%s/Paseo.app"}]}]}' \
+  "${BREWAU_APPDIR}" >"${BREWAU_STATE_DIR}/catalog.json"
+protection
+check '[[ "${OUTPUT}" == *"Legacy brewau pin: ${BREWAU_APPDIR}/Paseo.app"* ]]' "doctor checks for live pins on installed app paths"
+chmod -N "${BREWAU_APPDIR}/Paseo.app"
+protection
+check '[[ "${OUTPUT}" != *"Legacy brewau pin"* ]]' "doctor stops reporting the pin after removal"
+
 USER_PATH="${PATH}"
 HOMEBREW_PREFIX_PATH="${WORK}/homebrew"
 mkdir -p "${HOMEBREW_PREFIX_PATH}/lib/node_modules/npm" "${HOMEBREW_PREFIX_PATH}/lib/node_modules/@microsoft/learn-cli" "${HOMEBREW_PREFIX_PATH}/lib/node_modules/plain"
