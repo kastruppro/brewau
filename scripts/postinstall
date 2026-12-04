@@ -1,5 +1,28 @@
 #!/bin/bash
-# Installer postinstall: all setup logic lives in brewau-setup so the .pkg and
-# install.sh behave identically.
+# Bound the PackageKit hook even if launchd, filesystem traversal, or a child stalls.
+exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/perl -e '
+use strict;
+use warnings;
+use POSIX qw(setsid WIFEXITED WEXITSTATUS WTERMSIG);
 
-exec /opt/brewau/libexec/brewau-setup install
+$| = 1;
+print "brewau: starting package setup\n";
+my $child = fork();
+defined($child) or die "brewau: could not start package setup: $!\n";
+if ($child == 0) {
+    setsid() != -1 or die "brewau: could not isolate package setup: $!\n";
+    exec("/opt/brewau/libexec/brewau-setup", "package-install")
+        or die "brewau: could not execute package setup: $!\n";
+}
+local $SIG{ALRM} = sub {
+    print STDERR "brewau: package setup timed out. Check install.log, then run sudo brewau repair.\n";
+    kill "TERM", -$child, $child;
+    sleep 2;
+    kill "KILL", -$child, $child;
+    exit 1;
+};
+alarm(240);
+waitpid($child, 0) == $child or die "brewau: could not wait for package setup: $!\n";
+alarm(0);
+exit(WIFEXITED($?) ? WEXITSTATUS($?) : 128 + WTERMSIG($?));
+'

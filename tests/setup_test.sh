@@ -431,6 +431,58 @@ printf '\n' >>"${WORK}/launch/com.kastruppro.brewau.scheduler.plist"
 check "fail" "$( (write_launchdaemon) >/dev/null 2>&1 && echo ok || echo fail)" "otherwise it may not"
 MOCK_RUNNING=""
 
+# A postinstall inside the updater never enters ordinary setup or stops its caller.
+FINISH_PLIST="${WORK}/launch/${FINISH_LABEL}.plist"
+UNINSTALL_PROGRESS="${WORK}/package-uninstall-progress"
+: >"${WORK}/launch-calls"
+output="$( (
+  brewau_self_update_running() { return 0; }
+  cmd_install() { echo "unexpected install work"; return 1; }
+  cmd_package_install
+) 2>&1)"
+package_status=$?
+check yes "$([[ ${package_status} == 0 && "${output}" != *"unexpected install work"* ]] && echo yes)" \
+  "postinstall returns while the parent Homebrew upgrade is still active"
+check 'finish-install --after-self-update' \
+  "$(plutil -extract ProgramArguments.1 raw -o - "${FINISH_PLIST}") $(plutil -extract ProgramArguments.2 raw -o - "${FINISH_PLIST}")" \
+  "postinstall schedules the same deferred installer with the self-update guard"
+check "bootout ${FINISH_LABEL}" "$(cat "${WORK}/launch-calls")" "postinstall never stops the installer job"
+check "install called" "$( (cmd_install() { echo 'install called'; }; cmd_package_install) )" \
+  "manual package setup still runs synchronously"
+
+mkdir -p "${WORK}/finish-state"
+touch "${WORK}/updater-running"
+output="$( (
+  BREWAU_STATE_DIR="${WORK}/finish-state"
+  BREWAU_USER="$(id -un)"
+  brewau_self_update_running() { [[ -e "${WORK}/updater-running" ]]; }
+  sleep() { echo "waiting outside the installer"; rm -f "${WORK}/updater-running"; }
+  with_setup_lock() {
+    [[ "${SETUP_LOCK}" == "${BREWAU_STATE_DIR}/operation.lock" && "${SETUP_LOCK_OWNER}" == "$(id -u)" && "$1" == 10 ]] || return 1
+    [[ ! -e "${WORK}/updater-running" ]] || return 1
+    echo "setup locked after updater completed"
+  }
+  cmd_finish_install --after-self-update
+) 2>&1)"
+check $'waiting outside the installer\nsetup locked after updater completed' "${output}" \
+  "the deferred worker only enters setup after self-update relinquishes the operation lock"
+check "yes" "$([[ ! -e "${FINISH_PLIST}" ]] && echo yes)" "only successful deferred setup removes its plist"
+
+# Exercise the PackageKit watchdog without a package or the live setup executable.
+cat >"${WORK}/postinstall-worker" <<'WORKER'
+#!/bin/bash
+[[ "$1" == package-install ]] || exit 9
+/bin/sleep 30
+WORKER
+chmod +x "${WORK}/postinstall-worker"
+sed -e "s#/opt/brewau/libexec/brewau-setup#${WORK}/postinstall-worker#" \
+    -e 's/alarm(240)/alarm(1)/' -e 's/sleep 2/sleep 0/' \
+    "${HERE}/../scripts/postinstall" >"${WORK}/postinstall"
+output="$(/bin/bash "${WORK}/postinstall" 2>&1)"
+check 1 "$?" "a hung package child is bounded"
+check yes "$([[ "${output}" == *"starting package setup"*"package setup timed out"* ]] && echo yes)" \
+  "postinstall logs its start and reports the deadline"
+
 # --- self-update -------------------------------------------------------------------
 BREWAU_ROOT="${WORK}/root"
 BREWAU_STATE_DIR="${WORK}/state"
@@ -463,6 +515,37 @@ check "" "$(self_update --now)" "UPGRADE_EXCLUDE turns self-update off"
 UPGRADE_EXCLUDE=""
 ALLOWED_TAPS="acme/tools"
 check "" "$(self_update --now)" "and so does removing the own tap from ALLOWED_TAPS"
+
+# A manual package update has already installed every pkg artifact.
+cask_meta="${HOMEBREW_PREFIX_PATH}/Caskroom/brewau/.metadata"
+stamp='20261201133656.123'
+mkdir -p "${cask_meta}/0.6.0/${stamp}/Casks"
+printf '{"artifacts":[]}\n' >"${cask_meta}/0.6.0/${stamp}/Casks/brewau.json"
+printf '{"source":{"tap":"kastruppro/tap"},"uninstall_artifacts":[],"uninstall_flight_blocks":false}\n' \
+  >"${cask_meta}/INSTALL_RECEIPT.json"
+repair_cask_as_service() { repair_self_cask_record "$@"; }
+brew_as_service() {
+  echo "$*" >>"${WORK}/brew-calls"
+  if [[ "$1" == info ]]; then
+    local registered=0.6.0
+    [[ ! -d "${cask_meta}/0.6.1" ]] || registered=0.6.1
+    printf '{"casks":[{"version":"%s","installed":"%s"}]}\n' "${MOCK_AVAILABLE}" "${registered}"
+  fi
+}
+ALLOWED_TAPS="kastruppro/tap"
+MOCK_AVAILABLE="0.6.0"
+: >"${WORK}/brew-calls"
+output="$(cmd_self_update --now 2>&1)"
+check 0 "$?" "repair succeeds with a package version ahead of the tap"
+check yes "$([[ "${output}" == *"updated the Homebrew cask record from 0.6.0 to 0.6.1"* ]] && echo yes)" \
+  "self-update verifies the repaired version with Homebrew"
+check "" "$(grep -E '^(install|upgrade|reinstall)' "${WORK}/brew-calls")" \
+  "record repair never runs the cask installer"
+check yes "$([[ -f "${cask_meta}/0.6.1/${stamp}/Casks/brewau.json" && ! -e "${cask_meta}/0.6.0" ]] && echo yes)" \
+  "the version directory is renamed without rewriting the caskfile"
+check yes "$([[ -d "${cask_meta%/*}/0.6.1" ]] && echo yes)" "the installed staging directory exists without a staged installer"
+mkdir -p "${cask_meta}/0.6.0"
+check 1 "$(repair_self_cask_record 0.6.0 0.6.2; echo "$?")" "unexpected metadata layouts are refused"
 
 # --- uninstall on a computer the MDM manages ------------------------------------------
 BREWAU_MANAGED_PREFS="${WORK}/managed.plist"

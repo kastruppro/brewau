@@ -563,6 +563,23 @@ run_upgrade() {
   [[ "${status}" == "ok" || "${status}" == blocked ]]
 }
 
+# The package can already be current even while Caskroom has an older receipt.
+filter_self_update() {
+  local json="$1" catalog="$2" current row count i name installed
+  installed="$(cat "${BREWAU_ROOT}/share/VERSION" 2>/dev/null)" || installed=""
+  row="$(brewau_self_cask_row "${catalog}")" || row=""
+  count="$(plutil -extract casks raw -expect array -o - - <<<"${json}")" || return 1
+  for ((i=count-1; i>=0; i--)); do
+    name="$(plutil -extract "casks.${i}.name" raw -o - - <<<"${json}" 2>/dev/null)" || continue
+    [[ "${name}" == "${BREWAU_CASK}" || ( "${name}" == brewau && -n "${row}" ) ]] || continue
+    current="$(plutil -extract "casks.${i}.current_version" raw -o - - <<<"${json}" 2>/dev/null)" || continue
+    if brewau_cask_is_current "${installed}" "${current}"; then
+      json="$(plutil -remove "casks.${i}" -o - - <<<"${json}")" || return 1
+    fi
+  done
+  printf '%s\n' "${json}"
+}
+
 # Publish complete JSON files atomically; a failed scan leaves the last good data intact.
 refresh_snapshot() {
   local greedy="" json catalog version
@@ -573,6 +590,7 @@ refresh_snapshot() {
   plutil -extract casks raw -o - - <<<"${json}" >/dev/null 2>&1 || return 1
   catalog="$(brew_run info --json=v2 --installed --cask)" || return 1
   plutil -extract casks raw -o - - <<<"${catalog}" >/dev/null 2>&1 || return 1
+  json="$(filter_self_update "${json}" "${catalog}")" || return 1
   printf '%s\n' "${catalog}" >"${BREWAU_STATE_DIR}/catalog.json.tmp" &&
     mv -f "${BREWAU_STATE_DIR}/catalog.json.tmp" "${BREWAU_STATE_DIR}/catalog.json" || return 1
   printf '%s\n' "${json}" >"${BREWAU_STATE_DIR}/updates.json.tmp" &&

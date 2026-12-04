@@ -133,6 +133,24 @@ brewau_version_newer() {
   return 1
 }
 
+# Match the package version used by brewau's updater and diagnostics.
+brewau_cask_is_current() {
+  local numeric='^[0-9]+(\.[0-9]+)*$'
+  [[ "$1" =~ ${numeric} && "$2" =~ ${numeric} ]] && ! brewau_version_newer "$2" "$1"
+}
+
+brewau_self_cask_row() {
+  local catalog="$1" count i
+  count="$(plutil -extract casks raw -expect array -o - - <<<"${catalog}" 2>/dev/null)" || return 1
+  for ((i = 0; i < count; i++)); do
+    if [[ "$(plutil -extract "casks.${i}.full_token" raw -o - - <<<"${catalog}" 2>/dev/null)" == "${BREWAU_CASK}" ]]; then
+      printf '%s\n' "${i}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # True while `brewau-agent self-update` runs: it holds the operation lock, so
 # no scan or upgrade can be busy, and it must not be stopped itself.
 brewau_self_update_running() {

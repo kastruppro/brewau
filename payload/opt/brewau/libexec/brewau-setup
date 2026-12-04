@@ -56,8 +56,8 @@ console_user() {
 
 # Runs brew as _brewau with the same environment the policy uses.
 brew_as_service() {
-  (cd / && sudo -u "${BREWAU_USER}" /bin/bash -p -c \
-    'source /opt/brewau/libexec/common.sh && brewau_load_config && brewau_exec_brew "$@"' brewau "$@")
+  (cd / && /usr/bin/sudo -n -u "${BREWAU_USER}" /bin/bash -p -c \
+    'source /opt/brewau/libexec/common.sh && brewau_load_config && BREWAU_PASSTHROUGH_ENV=HOMEBREW_NO_AUTO_UPDATE=1 brewau_exec_brew "$@"' brewau "$@")
 }
 
 # Writes `brew info --json=v2 --installed --cask` to a temp file and prints
@@ -76,8 +76,8 @@ installed_casks_json() {
 free_id() {
   local id
   for ((id = 400; id < 500; id++)); do
-    if ! dscl . -search /Users UniqueID "${id}" | grep -q . &&
-      ! dscl . -search /Groups PrimaryGroupID "${id}" | grep -q .; then
+    if ! dscl . -search /Users UniqueID "${id}" | grep . >/dev/null &&
+      ! dscl . -search /Groups PrimaryGroupID "${id}" | grep . >/dev/null; then
       echo "${id}"
       return 0
     fi
@@ -413,6 +413,7 @@ write_launchdaemon() {
   local suffix command label plist tmp i schedule user in_self_update=0
   brewau_self_update_running && in_self_update=1
   for suffix in upgrade scan scheduler selfupdate; do
+    [[ "${suffix}" != selfupdate || ${in_self_update} == 0 ]] || continue
     command="${suffix}"
     schedule=""
     user="<key>UserName</key><string>${BREWAU_USER}</string>
@@ -457,7 +458,7 @@ EOF
       rm -f "${tmp}"
       continue
     fi
-    if launchctl print "system/${label}" 2>/dev/null | grep -q 'state = running'; then
+    if launchctl print "system/${label}" 2>/dev/null | grep -F 'state = running' >/dev/null; then
       # A self-update is installing this package: stopping its own job would
       # stop the installer. The next install or reload applies the change.
       if [[ "${suffix}" == "selfupdate" ]]; then
@@ -467,7 +468,7 @@ EOF
       fi
       # Never terminate an upgrade to apply settings or install a new scheduler.
       # A self-update holds the operation lock, so then nothing is upgrading.
-      if [[ ${in_self_update} -eq 0 ]]; then
+      if [[ ${in_self_update} -eq 0 && "${BREWAU_FINISH_SELF_UPDATE:-0}" != 1 ]]; then
         rm -f "${tmp}"
         brewau_die "${label} is running; wait for it to finish and run sudo brewau reload"
       fi
@@ -524,13 +525,52 @@ sync_tap_trust() {
   done <<<"${trusted}"
 }
 
+# Homebrew 7.0.x gets the installed version from the caskfile's directory.
+# shortcut: only the pkg-only JSON layout is supported, extend when Homebrew changes it.
+repair_self_cask_record() (
+  local old="$1" new="$2" base="${HOMEBREW_PREFIX_PATH}/Caskroom/brewau"
+  local meta="${base}/.metadata" path caskfile receipt
+  brewau_version_newer "${new}" "${old}" || return 1
+  for path in "${HOMEBREW_PREFIX_PATH}" "${base%/*}" "${base}" "${meta}" "${meta}/${old}"; do
+    [[ -d "${path}" && ! -L "${path}" ]] || return 1
+  done
+  receipt="${meta}/INSTALL_RECEIPT.json"
+  [[ -f "${receipt}" && ! -L "${receipt}" ]] || return 1
+  [[ "$(plutil -extract source.tap raw -o - "${receipt}" 2>/dev/null)" == "${BREWAU_TAP}" &&
+     "$(plutil -extract uninstall_artifacts raw -expect array -o - "${receipt}" 2>/dev/null)" == 0 &&
+     "$(plutil -extract uninstall_flight_blocks raw -expect bool -o - "${receipt}" 2>/dev/null)" == false ]] || return 1
+
+  # Rename the single installed version atomically and retain receipt provenance.
+  set -- "${meta}"/*/
+  [[ $# == 1 && "$1" == "${meta}/${old}/" ]] || return 1
+  set -- "${meta}/${old}"/*/
+  [[ $# == 1 && -d "$1" && ! -L "${1%/}" ]] || return 1
+  path="${1%/}/Casks"
+  [[ -d "${path}" && ! -L "${path}" ]] || return 1
+  set -- "${path}"/*
+  [[ $# == 1 && "$1" == "${path}/brewau.json" && -f "$1" && ! -L "$1" &&
+     "$(plutil -convert json -o - "$1" 2>/dev/null)" == '{"artifacts":[]}' ]] || return 1
+  caskfile="$1"
+  [[ "${caskfile#"${meta}/${old}/"}" =~ ^[0-9]{14}\.[0-9]+/Casks/brewau\.json$ ]] || return 1
+  [[ ! -e "${meta}/${new}" && ! -L "${meta}/${new}" && ! -L "${base}/${new}" ]] || return 1
+  mkdir -p "${base}/${new}" || return 1
+  /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "could not move cask metadata: $!\n"' \
+    "${meta}/${old}" "${meta}/${new}"
+)
+
+repair_cask_as_service() {
+  /usr/bin/sudo -n -u "${BREWAU_USER}" /bin/bash -p -c \
+    'BREWAU_SETUP_TEST=1; source "$1"; repair_self_cask_record "$2" "$3"' \
+    brewau "${BREWAU_LIBEXEC}/brewau-setup" "$@"
+}
+
 # Updates brewau from its own cask when a scheduled upgrade asked for it (the
 # due marker), or at once with --now. brewau-agent runs this as root while it
 # holds the operation lock, so the package scripts neither wait for nor stop
 # the job that is installing them (see brewau_self_update_running).
 cmd_self_update() {
   require_root
-  local now="${1:-}" due="${BREWAU_STATE_DIR}/self-update-due" word installed available json action=install
+  local now="${1:-}" due="${BREWAU_STATE_DIR}/self-update-due" word installed available registered json action=install
   brewau_load_config
   if [[ "${now}" != "--now" ]]; then
     [[ -e "${due}" ]] || return 0
@@ -557,12 +597,23 @@ cmd_self_update() {
   json="$(brew_as_service info --json=v2 --cask "${BREWAU_CASK}")" || brewau_die "could not read ${BREWAU_CASK}"
   available="$(plutil -extract casks.0.version raw -o - - <<<"${json}" 2>/dev/null)" ||
     brewau_die "${BREWAU_CASK} has no version"
+  registered="$(plutil -extract casks.0.installed raw -expect string -o - - <<<"${json}" 2>/dev/null)" || registered=""
   if ! brewau_version_newer "${available}" "${installed}"; then
+    if brewau_cask_is_current "${installed}" "${available}" && brewau_version_newer "${installed}" "${registered}"; then
+      if repair_cask_as_service "${registered}" "${installed}" &&
+        json="$(brew_as_service info --json=v2 --cask "${BREWAU_CASK}")" &&
+        [[ "$(plutil -extract casks.0.installed raw -expect string -o - - <<<"${json}" 2>/dev/null)" == "${installed}" ]]; then
+        log "updated the Homebrew cask record from ${registered} to ${installed}"
+      else
+        log "warning: could not refresh the Homebrew cask record (registered ${registered}, installed ${installed})"
+        return 1
+      fi
+    fi
     log "brewau ${installed} is up to date"
     return 0
   fi
   # A package installed without Homebrew is not registered as the cask yet.
-  plutil -extract casks.0.installed raw -o - - <<<"${json}" >/dev/null 2>&1 && action=upgrade
+  [[ -z "${registered}" ]] || action=upgrade
   log "updating brewau ${installed} to ${available}"
   brew_as_service "${action}" --cask "${BREWAU_CASK}" || brewau_die "could not update brewau to ${available}"
   log "brewau is now $(cat "${BREWAU_ROOT}/share/VERSION" 2>/dev/null)"
@@ -581,13 +632,15 @@ homebrew_installing_brewau() {
 # Taking the prefix over under that Homebrew would break its last steps, so a
 # one-shot LaunchDaemon finishes the install once Homebrew has exited.
 defer_first_install() {
+  local finish_arguments=""
+  if [[ "${1:-}" == --after-self-update ]]; then finish_arguments='<string>--after-self-update</string>'; fi
   cat >"${FINISH_PLIST}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>${FINISH_LABEL}</string>
   <key>ProgramArguments</key><array>
-    <string>${BREWAU_LIBEXEC}/brewau-setup</string><string>finish-install</string>
+    <string>${BREWAU_LIBEXEC}/brewau-setup</string><string>finish-install</string>${finish_arguments}
   </array>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/var/log/brewau-install.log</string>
@@ -599,21 +652,45 @@ EOF
   chmod 0644 "${FINISH_PLIST}"
   launchctl bootout "system/${FINISH_LABEL}" 2>/dev/null || true
   launchctl bootstrap system "${FINISH_PLIST}" || brewau_die "could not schedule the rest of the install"
-  log "Homebrew is still installing brewau; brewau finishes setting up as soon as it is done"
+  log "Homebrew is still installing brewau. Setup will continue after it exits."
   log "(see /var/log/brewau-install.log)"
+}
+
+cmd_package_install() {
+  require_root
+  [[ ! -e "${UNINSTALL_PROGRESS}" ]] ||
+    brewau_die "uninstall is in progress. Run sudo brewau uninstall again before reinstalling"
+  if brewau_self_update_running; then
+    # The parent upgrade cannot release its Homebrew locks until postinstall exits.
+    defer_first_install --after-self-update
+  else
+    cmd_install
+  fi
 }
 
 cmd_finish_install() {
   require_root
-  local i
-  # Homebrew needs seconds after the package; give up waiting after 30 minutes.
+  local i uid
   for ((i = 0; i < 1800; i++)); do
-    homebrew_installing_brewau || break
+    if [[ "${1:-}" == --after-self-update ]]; then
+      brewau_self_update_running || break
+    else
+      homebrew_installing_brewau || break
+    fi
     sleep 1
   done
-  # Runs once: launchd forgets the job at the next restart.
+  [[ ${i} -lt 1800 ]] || brewau_die "Homebrew is still running. Run sudo brewau repair after it exits"
+  if [[ "${1:-}" == --after-self-update ]]; then
+    uid="$(id -u "${BREWAU_USER}")"
+    SETUP_LOCK="${BREWAU_STATE_DIR}/operation.lock" SETUP_LOCK_OWNER="${uid}" \
+      with_setup_lock 10 /bin/bash -p -c 'BREWAU_SETUP_TEST=1; source "$1"; BREWAU_NO_DEFER=1 BREWAU_FINISH_SELF_UPDATE=1 cmd_install' \
+        brewau "${BREWAU_LIBEXEC}/brewau-setup" ||
+      brewau_die "deferred setup did not finish. Run sudo brewau repair"
+  else
+    BREWAU_NO_DEFER=1 cmd_install
+  fi
+  # The job runs once. launchd forgets the registration at the next restart.
   rm -f "${FINISH_PLIST}"
-  BREWAU_NO_DEFER=1 cmd_install
 }
 
 # A running brewau app keeps the old version's code after an upgrade (the
@@ -1198,13 +1275,14 @@ main() {
   trap "report_failure '${1:-}'" EXIT
   case "${1:-}" in
     install) shift; cmd_install "$@" ;;
+    package-install) cmd_package_install ;;
     reload) cmd_reload ;;
     allow-user) require_root; allow_user "${2:?user required}" ;;
     deny-user) require_root; deny_user "${2:?user required}" ;;
     uninstall) cmd_uninstall ;;
     trust-app) cmd_trust_app "${2:?app required}" ;;
     self-update) cmd_self_update "${2:-}" ;;
-    finish-install) cmd_finish_install ;;
+    finish-install) cmd_finish_install "${2:-}" ;;
     move-service-data) cmd_move_service_data "${2:?user required}" "${3:?formula required}" ;;
     *) brewau_die "usage: brewau-setup install|reload|allow-user|deny-user|uninstall|trust-app|move-service-data|self-update|finish-install" ;;
   esac
@@ -1215,11 +1293,11 @@ with_setup_lock() {
   /usr/bin/env -i PATH="${PATH}" /usr/bin/perl -e '
     use Fcntl qw(:flock O_CREAT O_RDWR O_NOFOLLOW O_NONBLOCK);
     use POSIX qw(WIFEXITED WEXITSTATUS WTERMSIG);
-    my ($path, $wait, @command) = @ARGV;
-    sysopen(my $lock, $path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600)
+    my ($path, $wait, $owner, @command) = @ARGV;
+    sysopen(my $lock, $path, ($owner eq "" ? O_CREAT : 0) | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600)
         or die "brewau: could not open the setup lock: $!\n";
     my @st = stat($lock);
-    @st && -f _ && $st[3] == 1 && $st[4] == $> && !($st[2] & 022)
+    @st && -f _ && $st[3] == 1 && $st[4] == ($owner eq "" ? $> : $owner) && !($st[2] & 022)
         or die "brewau: invalid setup lock\n";
     my $busy = "brewau: setup is busy. Try again when it finishes.\n";
     local $SIG{ALRM} = sub { die $busy };
@@ -1230,12 +1308,12 @@ with_setup_lock() {
     my $status = system { $command[0] } @command;
     exit 1 if $status == -1;
     exit(WIFEXITED($status) ? WEXITSTATUS($status) : 128 + WTERMSIG($status));
-  ' -- "${SETUP_LOCK}" "$@"
+  ' -- "${SETUP_LOCK}" "$1" "${SETUP_LOCK_OWNER:-}" "${@:2}"
 }
 
 if [[ -z "${BREWAU_SETUP_TEST:-}" ]]; then
   case "${1:-}" in
-    install | reload | uninstall | finish-install)
+    install | package-install | reload | uninstall | finish-install)
       # Launchd can start the deferred install before postinstall has released the lock.
       setup_lock_wait=0
       [[ "$1" == finish-install ]] && setup_lock_wait=30

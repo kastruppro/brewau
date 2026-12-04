@@ -320,6 +320,18 @@ doctor_language_prefixes() {
   done
 }
 
+doctor_self_cask_record() {
+  local catalog row current recorded
+  catalog="$(cat "${BREWAU_STATE_DIR}/catalog.json" 2>/dev/null)" || return 0
+  row="$(brewau_self_cask_row "${catalog}")" || return 0
+  current="$(plutil -extract "casks.${row}.version" raw -o - - <<<"${catalog}" 2>/dev/null)" || return 0
+  recorded="$(plutil -extract "casks.${row}.installed" raw -o - - <<<"${catalog}" 2>/dev/null)" || return 0
+  if brewau_cask_is_current "${VERSION}" "${current}" && brewau_version_newer "${VERSION}" "${recorded}" &&
+    [[ -d "${HOMEBREW_PREFIX_PATH}/Caskroom/brewau/.metadata/${recorded}" ]]; then
+    bad "Homebrew records brewau ${recorded}, but the installed package is ${VERSION}. Run sudo brewau self-update to refresh the record."
+  fi
+}
+
 cmd_doctor() {
   FAILED=0
   local brew_path owner writable
@@ -417,6 +429,7 @@ cmd_doctor() {
   fi
 
   doctor_app_protection
+  doctor_self_cask_record
   doctor_language_prefixes
   return "${FAILED}"
 }

@@ -105,7 +105,7 @@ check "fail" "$(mv -h "${stage}/.homebrew-backup-test" "${stage}/Rename.app" 2>/
 chmod -N "${stage}/.homebrew-backup-test"
 chmod +a# 1 "everyone deny delete,writeattr" "${safe}"
 mixed_acl="$(brewau_acl "${safe}")"
-check "yes" "$(brewau_unpin_app "${safe}" false 2>&1 | grep -q 'remove it manually' && echo yes)" \
+check "yes" "$(brewau_unpin_app "${safe}" false 2>&1 | grep -F 'remove it manually' >/dev/null && echo yes)" \
   "a mixed ACL is reported without invoking chmod"
 check "${mixed_acl}" "$(brewau_acl "${safe}")" "both mixed entries are unchanged"
 check "no" "$(brewau_app_needs_protection "${safe}" && echo yes || echo no)" \
@@ -430,7 +430,7 @@ check "${REPO}: .git is not a plain repository directory" "$(brewau_repo_problem
 HOMEBREW_PREFIX_PATH="${WORK}/brewprefix"
 mkdir -p "${HOMEBREW_PREFIX_PATH}/Library/Taps/acme/homebrew-file"
 echo "gitdir: /tmp/elsewhere" >"${HOMEBREW_PREFIX_PATH}/Library/Taps/acme/homebrew-file/.git"
-check "yes" "$(brewau_repos | grep -qx "${HOMEBREW_PREFIX_PATH}/Library/Taps/acme/homebrew-file" && echo yes || echo no)" \
+check "yes" "$(brewau_repos | grep -Fx "${HOMEBREW_PREFIX_PATH}/Library/Taps/acme/homebrew-file" >/dev/null && echo yes || echo no)" \
   "a tap whose .git is a file is checked too"
 HOMEBREW_PREFIX_PATH="${WORK}/prefix"
 

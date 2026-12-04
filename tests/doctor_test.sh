@@ -61,6 +61,20 @@ unset DSCL_RC
 BREWAU_STATE_DIR="${WORK}/state"
 BREWAU_LOG_DIR="${WORK}/logs"
 mkdir -p "${BREWAU_STATE_DIR}" "${BREWAU_LOG_DIR}"
+output="$( (
+  HOMEBREW_PREFIX_PATH="${WORK}/self-cask-prefix"
+  VERSION=0.10.1
+  stale="${HOMEBREW_PREFIX_PATH}/Caskroom/brewau/.metadata/0.10.0"
+  mkdir -p "${stale}"
+  printf '{"casks":[{"full_token":"kastruppro/tap/brewau","version":"0.10.1","installed":"0.10.0"}]}' >"${BREWAU_STATE_DIR}/catalog.json"
+  doctor_self_cask_record
+  rmdir "${stale}"
+  printf 'after repair: %s\n' "$(doctor_self_cask_record)"
+) )"
+check '[[ "${output}" == *"installed package is 0.10.1"*"sudo brewau self-update"*$'\''\nafter repair: '\'' ]]' \
+  "doctor detects the stale record and stops reporting it after repair"
+rm -f "${BREWAU_STATE_DIR}/catalog.json"
+
 echo 'could not protect Docker.app' >"${BREWAU_LOG_DIR}/upgrade.log"
 protection() { FAILED=0; OUTPUT="$(doctor_app_protection; echo "FAILED=${FAILED}")"; }
 protection

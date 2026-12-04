@@ -256,6 +256,24 @@ UPDATE_HOMEBREW=0
 run_scan >/dev/null 2>&1
 check '! called "update"' "optional Homebrew refresh is respected"
 
+scenario "scan uses the package version for brewau"
+BREWAU_ROOT="${WORK}/self-cask-root"
+mkdir -p "${BREWAU_ROOT}/share"
+printf '2\n' >"${BREWAU_ROOT}/share/VERSION"
+MOCK_OUTDATED_CASKS="brewau vendor/tap/brewau postman"
+MOCK_CATALOG='{"casks":[{"token":"brewau","full_token":"kastruppro/tap/brewau","version":"2","installed":"1"}]}'
+UPDATE_HOMEBREW=0
+run_scan >/dev/null 2>&1
+snapshot="${BREWAU_STATE_DIR}/updates.json"
+check '[[ "$(plutil -extract casks raw -o - "${snapshot}")" == 2 &&
+  "$(plutil -extract casks.0.name raw -o - "${snapshot}")" == vendor/tap/brewau ]]' \
+  "a stale own cask is hidden, while a different tap and other updates remain visible"
+MOCK_OUTDATED_CASKS="kastruppro/tap/brewau"
+printf '1\n' >"${BREWAU_ROOT}/share/VERSION"
+run_scan >/dev/null 2>&1
+check '[[ "$(plutil -extract casks.0.name raw -o - "${snapshot}")" == kastruppro/tap/brewau ]]' \
+  "a newer release remains visible"
+
 scenario "brewau itself is left to the self-update job"
 MOCK_OUTDATED_CASKS="firefox kastruppro/tap/brewau"
 run
