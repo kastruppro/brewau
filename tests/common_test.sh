@@ -541,12 +541,16 @@ brewau_bound_update 0.5 /usr/bin/perl -MFcntl=:flock -e '
   $SIG{INT} = "IGNORE" unless $pid;
   sleep 10;
 ' "${update_lock}" "${update_interrupt}" || update_status=$?
-check 124 "${update_status}" "returns a distinct timeout status"
+check 125 "${update_status}" "distinguishes a timeout that needed KILL"
 check yes "$([[ -f "${update_interrupt}" ]] && echo yes)" "lets brew run its interrupt handler"
 check 0 "$(/usr/bin/perl -MFcntl=:flock -e '
   open(my $lock, "+<", $ARGV[0]) or die $!;
   exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : 1);
 ' "${update_lock}"; echo "$?")" "releases the unchanged lock file even with an INT-resistant child"
+
+update_status=0
+brewau_bound_update 0.5 /usr/bin/perl -e '$SIG{INT} = sub { exit 130 }; sleep 10' || update_status=$?
+check 124 "${update_status}" "a graceful timeout needs no forced termination"
 
 # --- brewau_self_update_running -------------------------------------------------
 BREWAU_SELF_UPDATE_MARKER="${WORK}/self-update.pid"

@@ -84,6 +84,7 @@ BREWAU_FORBIDDEN_TAPS_CACHED=0
 
 # NAME=value pairs brewau_exec_brew passes on (set by the policy).
 BREWAU_PASSTHROUGH_ENV=""
+BREWAU_OPERATION=""
 
 # The legacy ACL entry brewau removes from cask apps (see brewau_unpin_app),
 # and how `ls -le` shows it.
@@ -131,6 +132,13 @@ brewau_version_newer() {
     ((10#${x} < 10#${y})) && return 1
   done
   return 1
+}
+
+# Only setup updates this marker. PackageKit copies VERSION before setup runs.
+brewau_setup_complete() {
+  local marker="${BREWAU_ROOT}/share/VERSION.complete"
+  [[ "$1" =~ ^[0-9]+(\.[0-9]+)*$ && -f "${marker}" && ! -L "${marker}" &&
+    "$(cat "${marker}")" == "$1" ]]
 }
 
 # Match the package version used by brewau's updater and diagnostics.
@@ -1007,40 +1015,120 @@ brewau_exec_brew_update() {
 # Keep the watchdog in the job's group and put brew and its children in their
 # own. Homebrew handles INT during update and releases its flock on exit.
 brewau_bound_update() {
+  brewau_brew_worker "$1" "" "" "${@:2}"
+}
+
+# The agent writes its identity before it starts the shell worker. Include both
+# start time and PID because the recorded timestamp has one-second precision.
+brewau_running_operation() {
+  /usr/bin/perl -MFcntl=:DEFAULT -MJSON::PP -e '
+    sysopen(my $file, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+    exit 1 unless -f $file;
+    my $length = read($file, my $data, 8193);
+    defined($length) && $length <= 8192 or exit 1;
+    my $op = eval { decode_json($data) };
+    exit 1 unless ref($op) eq "HASH" && !defined($op->{finished});
+    my ($kind, $pid, $started) = @$op{qw(kind processID started)};
+    exit 1 unless defined($kind) && $kind =~ /\A(?:scan|upgrade|protect|self-update)\z/;
+    if ($kind eq "protect" || $kind eq "self-update") { print "$kind\n"; exit 0; }
+    exit 1 unless defined($pid) && $pid =~ /\A[1-9][0-9]+\z/ &&
+      defined($started) && $started =~ /\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z/;
+    print "$kind $pid.$started\n";
+  ' -- "${BREWAU_STATE_DIR}/operation.json"
+}
+
+brewau_stop_requested() {
+  [[ -n "${BREWAU_OPERATION:-}" ]] || return 1
+  brewau_brew_worker 0 "${BREWAU_STATE_DIR}" "${BREWAU_OPERATION}"
+}
+
+# The worker, not the root CLI, owns the un-reaped group leader and can signal
+# the group without trusting a PID read from service-writable state.
+brewau_brew_worker() {
   /usr/bin/perl -e '
     use strict;
     use warnings;
+    use Fcntl qw(:DEFAULT);
     use POSIX qw(setpgid WNOHANG WIFEXITED WEXITSTATUS WTERMSIG);
     use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 
-    my $deadline = clock_gettime(CLOCK_MONOTONIC) + shift;
-    my $interrupted = 0;
-    local $SIG{TERM} = sub { $interrupted = 1 };
-    my $pid = fork();
-    die "brewau: could not start brew update: $!\n" unless defined $pid;
-    if (!$pid) {
-      die "brewau: could not isolate brew update: $!\n" unless defined setpgid(0, 0);
-      $SIG{TERM} = $SIG{INT} = "DEFAULT";
-      exec { $ARGV[0] } @ARGV or die "brewau: could not execute brew update: $!\n";
+    my ($timeout, $state, $op, @command) = @ARGV;
+    sub cancelled {
+      return 0 unless length($op);
+      sysopen(my $file, "$state/stop.$op", O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or return 0;
+      my @st = stat($file);
+      return 0 unless @st && -f _ && $st[4] == 0 && !($st[2] & 022) && $st[7] == length($op);
+      my $length = read($file, my $value, length($op));
+      return defined($length) && $length == length($op) && $value eq $op;
     }
-    # Either the parent or the child can run first. The child checks before exec.
-    setpgid($pid, $pid);
-    while (!$interrupted && clock_gettime(CLOCK_MONOTONIC) < $deadline) {
+    exit(cancelled() ? 0 : 1) unless @command;
+    exit 130 if cancelled();
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+    my $stop = 0;
+    local $SIG{TERM} = sub { $stop = 143 };
+    pipe(my $ready, my $start) or die "brewau: could not prepare brew: $!\n";
+    my $pid = fork();
+    die "brewau: could not start brew: $!\n" unless defined $pid;
+    if (!$pid) {
+      $SIG{TERM} = $SIG{INT} = "DEFAULT";
+      close($start);
+      exit 1 unless read($ready, my $go, 1);
+      close($ready);
+      exit 130 if cancelled();
+      exec { $command[0] } @command or die "brewau: could not execute brew: $!\n";
+    }
+    close($ready);
+    my $group;
+    END { unlink $group if defined $group }
+    my $registered = defined setpgid($pid, $pid);
+    if ($registered && length($op)) {
+      my $path = "$state/brew-group.$op";
+      if (sysopen(my $file, $path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) {
+        $group = $path;
+        $registered = print($file "$pid\n") && close($file);
+      } else {
+        $registered = 0;
+      }
+    }
+    # The child has no work to interrupt until the group registration succeeds.
+    my $started = $registered && !$stop && print {$start} "1";
+    close($start);
+    if (!$started) {
+      waitpid($pid, 0);
+      exit($stop || 1);
+    }
+    while (!$stop) {
       if (waitpid($pid, WNOHANG) == $pid) {
         my $status = WIFEXITED($?) ? WEXITSTATUS($?) : 128 + WTERMSIG($?);
-        exit($status == 124 ? 1 : $status);
+        exit($timeout && ($status == 124 || $status == 125) ? 1 : $status);
       }
+      if (cancelled()) { $stop = 130; last; }
+      if ($timeout && clock_gettime(CLOCK_MONOTONIC) >= $deadline) { $stop = 124; last; }
       sleep(0.1);
     }
-    # Keep the leader unreaped across the grace period so its PID cannot be reused.
-    kill($interrupted ? "TERM" : "INT", -$pid);
-    sleep(2);
-    kill("KILL", -$pid);
+    # Keep the leader unreaped so another job cannot reuse its group ID.
+    kill($stop == 124 ? "INT" : "TERM", -$pid);
+    if ($stop == 130) {
+      while (1) {
+        if (open(my $ps, "-|", "/bin/ps", "-ax", "-o", "pgid=,stat=")) {
+          my $live = 0;
+          while (<$ps>) { $live = 1 if /\A\s*$pid\s+[^Z\s]/; }
+          last if close($ps) && !$live;
+        }
+        if ($timeout && clock_gettime(CLOCK_MONOTONIC) >= $deadline) { $stop = 124; last; }
+        sleep(0.25);
+      }
+    }
+    if ($stop != 130) {
+      sleep(2);
+      my $forced = kill("KILL", -$pid);
+      $stop = 125 if $stop == 124 && $forced;
+    }
     for (1..20) {
-      exit($interrupted ? 143 : 124) if waitpid($pid, WNOHANG) == $pid;
+      exit($stop) if waitpid($pid, WNOHANG) == $pid;
       sleep(0.1);
     }
-    die "brewau: brew update did not exit after KILL\n";
+    die "brewau: brew did not exit after KILL\n";
   ' -- "$@"
 }
 
@@ -1074,7 +1162,9 @@ _brewau_exec_brew() {
     tmp="/private/tmp"
     sudo=(/usr/bin/sudo -n)
   fi
-  if [[ "${timeout}" != 0 ]]; then
+  if [[ "${as}" != root && -n "${BREWAU_OPERATION}" ]]; then
+    command=(brewau_brew_worker "${timeout}" "${BREWAU_STATE_DIR}" "${BREWAU_OPERATION}")
+  elif [[ "${timeout}" != 0 ]]; then
     command=(brewau_bound_update "${timeout}")
   fi
   # shellcheck disable=SC2086
@@ -1158,6 +1248,23 @@ brewau_repos() {
   done
   return 0
 }
+
+# Git's on-disk write locks are separate from Homebrew's kernel update lock.
+brewau_git_locks() {
+  local repo
+  while IFS= read -r repo; do
+    [[ -d "${repo}/.git" && ! -L "${repo}/.git" ]] || continue
+    find "${repo}/.git" -name objects -prune -o -type f -name '*.lock' -print || return 1
+  done < <(brewau_repos)
+}
+
+# A failed inspection also cannot establish that it is safe to use the taps.
+brewau_update_left_locks() {
+  local locks
+  locks="$(brewau_git_locks)" || return 0
+  [[ -n "${locks}" ]]
+}
+
 
 # `brew services start` as root makes the service's keg root-owned (and
 # sticky) so users cannot edit what root runs. Here the prefix belongs to

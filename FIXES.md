@@ -65,8 +65,12 @@ All fixed items have tests (`make test`) except where root is needed (noted).
 
 - [x] Bound Homebrew refreshes in upgrades, scans and manual self-updates. After a five-minute
   timeout the job logs the warning and continues using the current tap data.
-- [x] Add sudo brewau stop to terminate the verified scan or upgrade and check that its operation
-  lock is free. Protect and self-update must finish.
+- [x] Make sudo brewau stop request cancellation for the current scan or upgrade. The worker
+  finishes app protection, stops at a safe point and releases the operation lock.
+- [x] Record the version after setup succeeds. An unfinished setup stays visible in scans and
+  doctor and cannot advance Homebrew's cask record.
+- [x] After a forced refresh, skip the run if Git lock files remain. Doctor lists stale locks
+  and points to the policy-approved update-reset command.
 
 ### Open follow-ups
 

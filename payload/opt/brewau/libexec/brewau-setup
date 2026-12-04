@@ -598,8 +598,12 @@ cmd_self_update() {
   elif [[ "${now}" == "--now" ]]; then
     local update_rc=0
     brew_as_service update >/dev/null || update_rc=$?
+    if [[ ${update_rc} == 125 ]] && brewau_update_left_locks; then
+      log "brew update interrupted; Git locks may remain. Run brewau doctor."
+      return 0
+    fi
     case "${update_rc}" in
-      124) log "brew update timed out; continuing with the current tap data" ;;
+      124 | 125) log "brew update timed out; continuing with the current tap data" ;;
       0) ;;
       *) log "warning: brew update failed; using ${BREWAU_TAP} as it is" ;;
     esac
@@ -610,6 +614,8 @@ cmd_self_update() {
     brewau_die "${BREWAU_CASK} has no version"
   registered="$(plutil -extract casks.0.installed raw -expect string -o - - <<<"${json}" 2>/dev/null)" || registered=""
   if ! brewau_version_newer "${available}" "${installed}"; then
+    brewau_setup_complete "${installed}" ||
+      brewau_die "brewau ${installed}: setup did not finish. Run sudo brewau repair."
     if brewau_cask_is_current "${installed}" "${available}" && brewau_version_newer "${installed}" "${registered}"; then
       if repair_cask_as_service "${registered}" "${installed}" &&
         json="$(brew_as_service info --json=v2 --cask "${BREWAU_CASK}")" &&
@@ -754,6 +760,9 @@ cmd_install() {
     return 0
   fi
 
+  local version
+  version="$(cat "${BREWAU_ROOT}/share/VERSION")" || return 1
+  [[ "${version}" =~ ^[0-9]+(\.[0-9]+)*$ ]] || brewau_die "could not read the setup version"
   ensure_service_account
   ensure_users_group
   ensure_dirs
@@ -794,6 +803,9 @@ cmd_install() {
   dscacheutil -flushcache 2>/dev/null || true
   touch "${INSTALLED_MARKER}"
   restart_brewau_app
+  [[ "$(cat "${BREWAU_ROOT}/share/VERSION")" == "${version}" ]] ||
+    brewau_die "the package version changed during setup"
+  brewau_write_state "${BREWAU_ROOT}/share/VERSION.complete" "${version}" || return 1
 
   log "installed. Open a new terminal; \`brew\` now runs through brewau."
   log "shell profiles of brewau users are configured with backups. Open /Applications/brewau.app for settings."

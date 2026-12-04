@@ -1,8 +1,7 @@
 #!/bin/bash
-# Tests for sudo brewau stop. The fixture records signals instead of sending them.
+# Test invocation-bound requests and stopping a private brew group.
 
 set -eu
-
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 PAYLOAD="${HERE}/../payload/opt/brewau"
 WORK="$(mktemp -d)"
@@ -13,68 +12,20 @@ sed -e "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" -e '/^case 
 # shellcheck source=/dev/null
 source "${WORK}/brewau"
 BREWAU_STATE_DIR="${WORK}"
+OP='41211.2026-12-04T11:32:51Z'
+NEXT='41211.2026-12-04T11:33:51Z'
 CALLS="${WORK}/calls"
 
-# A real nonblocking flock probe sees both an unlocked file and a live holder.
-touch "${WORK}/operation.lock"
-stop_lock_free
-/usr/bin/perl -MFcntl=:flock -e '
-  open(my $lock, "+<", $ARGV[0]) or die $!;
-  flock($lock, LOCK_EX) or die $!;
-  open(my $ready, ">", $ARGV[1]) or die $!;
-  close($ready);
-  select(undef, undef, undef, 2);
-' "${WORK}/operation.lock" "${WORK}/ready" &
-lock_pid=$!
-for ((i = 0; i < 40; i++)); do
-  [[ ! -e "${WORK}/ready" ]] || break
-  sleep 0.025
-done
-[[ -e "${WORK}/ready" ]]
-rc=0
-stop_lock_free || rc=$?
-[[ ${rc} == 75 ]]
-wait "${lock_pid}"
-stop_lock_free
-
+# Run the production code with fixtures owned by the account running the tests.
+eval "$(declare -f brewau_brew_worker | sed 's/\$st\[4\] == 0/$st[4] == $>/')"
 id() { echo "${MOCK_UID:-0}"; }
 brewau_self_update_running() { [[ "${MOCK_SELF_UPDATE:-0}" == 1 ]]; }
-stop_lock_free() { [[ -e "${WORK}/stopped" ]] || return 75; }
-stop_log() { printf '%s\n' "$1" >"${WORK}/log"; }
-sleep() { :; }
-launchctl() {
-  case "$*" in
-    "print ${MOCK_LABEL:-system/com.kastruppro.brewau.scheduler}") echo "pid = 41211" ;;
-    "kill TERM "*) echo "$*" >>"${CALLS}" ;;
-    *) return 1 ;;
-  esac
-}
-kill() {
-  echo "$*" >>"${CALLS}"
-  if [[ "$*" == "-KILL -- -41213" ]]; then touch "${WORK}/stopped"; fi
-}
+launchctl() { echo "unexpected launchctl" >>"${CALLS}"; return 1; }
 ps() {
-  case "$*" in
-    *uid=,command=*)
-      [[ "${MOCK_PROTECT:-0}" == 0 ]] || echo "0 ${BREWAU_LIBEXEC}/brewau-agent protect"
-      ;;
-    *pgid=,lstart=*)
-      if ! grep -q '^kill TERM' "${CALLS}"; then
-        echo '41211 1 41211 Fri Dec  4 11:32:51 2026 S'
-        echo '41212 41211 41211 Fri Dec  4 11:32:51 2026 S'
-      fi
-      if [[ ! -e "${WORK}/stopped" ]]; then
-        echo '41213 41212 41213 Fri Dec  4 11:32:53 2026 S'
-        echo '41214 41213 41213 Fri Dec  4 11:32:54 2026 S'
-      fi
-      echo '41215 1 41215 Fri Dec  4 11:30:51 2026 S'
-      ;;
-  esac
+  [[ "${MOCK_PROTECT:-0}" == 0 ]] || echo "0 ${BREWAU_LIBEXEC}/brewau-agent protect"
 }
-reset() {
-  : >"${CALLS}"
-  rm -f "${WORK}/stopped"
-  printf '{"kind":"%s","processID":%s}\n' "$1" "${2:-41211}" >"${WORK}/operation.json"
+state() {
+  printf '{"kind":"%s","processID":41211,"started":"%s"%s}\n' "$1" "${2:-${OP#*.}}" "${3:-}" >"${WORK}/operation.json"
 }
 refuses() {
   local error
@@ -85,27 +36,72 @@ refuses() {
   [[ "${error}" == *"$1"* && ! -s "${CALLS}" ]]
 }
 
-reset scan
+# The CLI waits on the real operation flock and never signals a launchd job.
+/usr/bin/perl -MFcntl=:flock -e '
+  open(my $lock, ">", "$ARGV[0]/operation.lock") or die $!;
+  flock($lock, LOCK_EX) or die $!;
+  open(my $ready, ">", "$ARGV[0]/lock-ready") or die $!;
+  close($ready);
+  for (1..200) { exit 0 if -f "$ARGV[0]/stop.$ARGV[1]"; select(undef,undef,undef,0.02); }
+  die "stop request never arrived";
+' "${WORK}" "${OP}" &
+holder=$!
+for ((i = 0; i < 50; i++)); do
+  [[ ! -e "${WORK}/lock-ready" ]] || break
+  /bin/sleep 0.02
+done
+[[ -e "${WORK}/lock-ready" ]]
+state scan
 output="$(cmd_stop)"
-[[ "${output}" == *"Stopped brewau scan (PID 41211)."* ]]
+wait "${holder}"
+[[ "${output}" == *"scan ended and released the operation lock."* ]]
 [[ "${output}" == *"brew reinstall --cask <name>"* ]]
-grep -Fq '[stop] Stopped brewau scan' "${WORK}/log"
-[[ "$(cat "${CALLS}")" == $'kill TERM system/com.kastruppro.brewau.scheduler\n-TERM -- -41213\n-KILL -- -41213' ]]
+[[ ! -e "${WORK}/stop.${OP}" && ! -s "${CALLS}" ]]
 [[ "$(cmd_stop)" == "No brewau job is running." ]]
 
-reset upgrade
-MOCK_LABEL=system/com.kastruppro.brewau.upgrade cmd_stop >/dev/null
-grep -qx 'kill TERM system/com.kastruppro.brewau.upgrade' "${CALLS}"
+# A cooperative request remains pending if a worker cannot stop yet.
+stop_lock_free() { return 75; }
+sleep() { :; }
+refuses "the operation lock is still held"
+[[ "$(cat "${WORK}/stop.${OP}")" == "${OP}" ]]
+state scan "${NEXT#*.}"
+[[ "$(brewau_running_operation)" == "scan ${NEXT}" ]]
+(BREWAU_OPERATION="${NEXT}"; ! brewau_stop_requested)
+mv "${WORK}/stop.${OP}" "${WORK}/stop.${NEXT}"
+(BREWAU_OPERATION="${NEXT}"; ! brewau_stop_requested)
+rm "${WORK}/stop.${NEXT}"
 
-reset scan 41215
-refuses "does not match a running launchd job"
-reset protect
+state protect
 refuses "protect must finish"
-reset self-update
+state self-update
 refuses "self-update must finish"
-reset scan
-MOCK_SELF_UPDATE=1 refuses "self-update must finish"
+state scan
 MOCK_PROTECT=1 refuses "protect must finish"
+MOCK_SELF_UPDATE=1 refuses "self-update must finish"
 MOCK_UID=501 refuses "run with sudo"
+state scan "${OP#*.}" ',"finished":"2026-12-04T11:34:51Z"'
+refuses "no running scan or upgrade was found"
 
+# The same watchdog that starts brew records its group and sends TERM only
+# while that group is active. It clears the record before the shell continues.
+brewau_brew_worker 0 "${WORK}" "${OP}" /usr/bin/perl -e '
+  $SIG{TERM} = sub { open(my $file, ">", "$ARGV[0]/term") or die $!; exit 0; };
+  open(my $ready, ">", "$ARGV[0]/brew-ready") or die $!;
+  close($ready);
+  sleep 5;
+' "${WORK}" &
+worker=$!
+for ((i = 0; i < 50; i++)); do
+  [[ ! -e "${WORK}/brew-ready" || ! -s "${WORK}/brew-group.${OP}" ]] || break
+  /bin/sleep 0.02
+done
+[[ -e "${WORK}/brew-ready" && -s "${WORK}/brew-group.${OP}" ]]
+stop_request "${OP}"
+rc=0
+wait "${worker}" || rc=$?
+[[ ${rc} == 130 && -e "${WORK}/term" && ! -e "${WORK}/brew-group.${OP}" ]]
+touch "${WORK}/brew-group.${NEXT}"
+rc=0
+brewau_brew_worker 0 "${WORK}" "${NEXT}" /usr/bin/touch "${WORK}/unregistered-start" || rc=$?
+[[ ${rc} == 1 && ! -e "${WORK}/unregistered-start" ]]
 echo "stop tests passed"

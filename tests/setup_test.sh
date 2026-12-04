@@ -483,11 +483,41 @@ check 1 "$?" "a hung package child is bounded"
 check yes "$([[ "${output}" == *"starting package setup"*"package setup timed out"* ]] && echo yes)" \
   "postinstall logs its start and reports the deadline"
 
+# The shared install path publishes completion only after setup succeeds.
+install_fixture() (
+  set -e
+  BREWAU_ROOT="${WORK}/completion-root"
+  BREWAU_LIBEXEC="${BREWAU_ROOT}/libexec"
+  INSTALLED_MARKER="${BREWAU_ROOT}/installed"
+  UNINSTALL_PROGRESS="${BREWAU_ROOT}/uninstall-progress"
+  HOMEBREW_BIN=/usr/bin/true
+  require_root() { :; }
+  for setup_step in ensure_service_account ensure_users_group ensure_dirs ensure_config brewau_load_config \
+    add_own_tap_once take_over_prefix check_repos write_system_files write_sudoers write_brew_env sync_tap_trust \
+    protect_cask_apps setup_users_shells dscacheutil restart_brewau_app; do
+    eval "${setup_step}() { :; }"
+  done
+  local install_outcome="$1"
+  write_launchdaemon() { [[ "${install_outcome}" == success ]]; }
+  cmd_install "${BREWAU_USER}"
+)
+mkdir -p "${WORK}/completion-root/share" "${WORK}/completion-root/libexec"
+touch "${WORK}/completion-root/installed"
+ln -s /usr/bin/true "${WORK}/completion-root/libexec/brewau-agent"
+printf '0.6.1\n' >"${WORK}/completion-root/share/VERSION"
+printf '0.6.0\n' >"${WORK}/completion-root/share/VERSION.complete"
+output="$(install_fixture failed 2>&1)"
+check 1 "$?" "setup fails when launchd setup fails"
+check 0.6.0 "$(cat "${WORK}/completion-root/share/VERSION.complete")" "failed setup retains the previous completion marker"
+output="$(install_fixture success 2>&1)"
+check 0 "$?" "successful setup finishes"
+check 0.6.1 "$(cat "${WORK}/completion-root/share/VERSION.complete")" "successful setup publishes the running package version"
 # --- self-update -------------------------------------------------------------------
 BREWAU_ROOT="${WORK}/root"
 BREWAU_STATE_DIR="${WORK}/state"
 mkdir -p "${BREWAU_ROOT}/share" "${BREWAU_STATE_DIR}" "${HOMEBREW_PREFIX_PATH}/Library/Taps/kastruppro/homebrew-tap"
 echo "0.6.1" >"${BREWAU_ROOT}/share/VERSION"
+cp "${BREWAU_ROOT}/share/VERSION" "${BREWAU_ROOT}/share/VERSION.complete"
 brewau_load_config() { :; }
 sync_tap_trust() { :; }
 UPGRADE_EXCLUDE=""
@@ -542,6 +572,12 @@ brew_as_service() {
 ALLOWED_TAPS="kastruppro/tap"
 MOCK_AVAILABLE="0.6.0"
 : >"${WORK}/brew-calls"
+printf '0.6.0\n' >"${BREWAU_ROOT}/share/VERSION.complete"
+output="$(cmd_self_update --now 2>&1)"
+check 1 "$?" "self-update reports an unfinished setup"
+check yes "$([[ "${output}" == *"setup did not finish"* && -d "${cask_meta}/0.6.0" ]] && echo yes)" \
+  "the stale cask record is preserved until setup finishes"
+cp "${BREWAU_ROOT}/share/VERSION" "${BREWAU_ROOT}/share/VERSION.complete"
 output="$(cmd_self_update --now 2>&1)"
 check 0 "$?" "repair succeeds with a package version ahead of the tap"
 check yes "$([[ "${output}" == *"brew update timed out; continuing with the current tap data"* ]] && echo yes)" \

@@ -35,6 +35,7 @@ json_entries() {
   printf ']'
 }
 
+brewau_stop_requested() { [[ -n "${BREWAU_OPERATION}" && -e "${BREWAU_STATE_DIR}/cancel" ]]; }
 # Mocked brew: answers from MOCK_* variables and records every call.
 brew_run() {
   echo "$*" >>"${CALLS}"
@@ -49,6 +50,7 @@ brew_run() {
       ;;
     "info --json=v2 --installed --cask") printf '%s\n' "${MOCK_CATALOG}" ;;
     "upgrade --cask"*)
+      if [[ "$*" == "upgrade --cask ${MOCK_CANCEL_CASK:-never}" ]]; then touch "${BREWAU_STATE_DIR}/cancel"; fi
       if [[ "$*" == *"${MOCK_CASK_FAIL:-never}" ]]; then echo "${MOCK_CASK_ERROR:-failure}"; return 1; fi
       ;;
     "upgrade --formula"*) return "${MOCK_UPGRADE_RC:-0}" ;;
@@ -60,6 +62,11 @@ eval "$(declare -f brewau_protect_apps | sed '1s/brewau_protect_apps/real_protec
 eval "$(declare -f protect_pending | sed '1s/protect_pending/real_protect_pending/; s#/usr/bin/sudo#fixture_sudo#g')"
 brewau_protect_installed_apps() {
   echo "protect" >>"${CALLS}"
+  if [[ "${MOCK_CANCEL_PROTECT:-0}" == 1 ]]; then
+    [[ -z "${BREWAU_OPERATION}" ]] || return 1
+    touch "${BREWAU_STATE_DIR}/cancel"
+    echo "protection finished" >>"${CALLS}"
+  fi
   local token
   if [[ -n "${MOCK_POST_PROTECT_REPORT:-}" && "$(grep -c '^protect$' "${CALLS}")" -gt 1 ]]; then
     printf '%s\n' "${MOCK_POST_PROTECT_REPORT}"
@@ -253,6 +260,22 @@ check '[[ $? -eq 0 ]]' "timeout is nonfatal for a scan"
 check '[[ "${SCAN_OUTPUT}" == *"[scan] brew update timed out; continuing with the current tap data"* ]]' "logs the scan timeout"
 check '[[ -s "${BREWAU_STATE_DIR}/updates.json" ]]' "publishes the snapshot using the current tap data"
 
+scenario "forced update with Git locks"
+locked_prefix="${WORK}/locked-prefix"
+mkdir -p "${locked_prefix}/.git" "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs"
+touch "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs/main.lock"
+MOCK_UPDATE_RC=125
+MOCK_OUTDATED_FORMULAE=wget
+HOMEBREW_PREFIX_PATH="${locked_prefix}" run
+check '[[ ${RC} == 0 && "${STATUS}" == skipped ]]' "interrupted update is nonfatal"
+check '! called "upgrade --formula wget"' "a leftover tap lock prevents upgrading"
+check '[[ "$(plutil -extract reason raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == update-interrupted ]]' "records the interrupt without an error"
+HOMEBREW_PREFIX_PATH="${locked_prefix}" run_scan >/dev/null 2>&1
+check '[[ $? == 0 && "$(plutil -extract reason raw -o - "${BREWAU_STATE_DIR}/last-scan-result.json")" == update-interrupted ]]' "scans also skip the interrupted refresh"
+rm "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs/main.lock"
+HOMEBREW_PREFIX_PATH="${locked_prefix}" run
+check '[[ ${RC} == 0 && "${STATUS}" == ok ]] && called "upgrade --formula wget"' "a forced timeout without Git locks can continue"
+
 scenario "scan does not install"
 MOCK_OUTDATED_CASKS="postman"
 UPDATE_HOMEBREW=1
@@ -282,6 +305,9 @@ MOCK_CATALOG='{"casks":[{"token":"brewau","full_token":"kastruppro/tap/brewau","
 UPDATE_HOMEBREW=0
 run_scan >/dev/null 2>&1
 snapshot="${BREWAU_STATE_DIR}/updates.json"
+check '[[ "$(plutil -extract casks raw -o - "${snapshot}")" == 3 ]]' "unfinished package setup keeps its cask visible"
+cp "${BREWAU_ROOT}/share/VERSION" "${BREWAU_ROOT}/share/VERSION.complete"
+run_scan >/dev/null 2>&1
 check '[[ "$(plutil -extract casks raw -o - "${snapshot}")" == 2 &&
   "$(plutil -extract casks.0.name raw -o - "${snapshot}")" == vendor/tap/brewau ]]' \
   "a stale own cask is hidden, while a different tap and other updates remain visible"
@@ -297,6 +323,20 @@ run
 check 'called "upgrade --cask firefox"' "other casks are upgraded"
 check '! grep -q "brewau" "${CALLS}"' "brewau is not upgraded by this job"
 check '[[ -e "${BREWAU_STATE_DIR}/self-update-due" ]]' "and asks for a self-update after the run"
+
+scenario "stop requested during protection"
+MOCK_OUTDATED_CASKS="firefox"
+MOCK_CANCEL_PROTECT=1 BREWAU_OPERATION=fixture run
+check '[[ ${RC} == 0 && "${STATUS}" == skipped ]] && called "protection finished"' "protection finishes before cancellation"
+check '! called "upgrade --cask firefox"' "cancel stops before touching casks"
+check '[[ "$(plutil -extract reason raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == cancelled ]]' "records a cooperative stop"
+
+scenario "stop requested between casks"
+MOCK_OUTDATED_CASKS="firefox postman"
+MOCK_CANCEL_CASK=firefox BREWAU_OPERATION=fixture run
+check '[[ ${RC} == 0 && "${STATUS}" == skipped ]] && called "upgrade --cask firefox"' "finishes the current upgrade"
+check '! called "upgrade --cask postman" && [[ "$(grep -c "^protect$" "${CALLS}")" == 2 ]]' "skips the next cask and completes post-upgrade protection"
+check '[[ "$(plutil -extract upgraded.0.name raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == firefox ]]' "keeps successful work in the result"
 
 scenario "one cask fails but the other succeeds"
 MOCK_OUTDATED_CASKS="parallels firefox"

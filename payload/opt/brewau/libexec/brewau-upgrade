@@ -45,8 +45,25 @@ brew_run() {
 brew_update() {
   local rc=0
   brew_run update || rc=$?
-  [[ ${rc} == 124 ]] || return "${rc}"
+  if [[ ${rc} == 125 ]] && brewau_update_left_locks; then
+    log "brew update interrupted; Git locks may remain. Run brewau doctor."
+    return 125
+  fi
+  [[ ${rc} == 124 || ${rc} == 125 ]] || return "${rc}"
   log "brew update timed out; continuing with the current tap data"
+}
+
+finish_skipped() {
+  write_state skipped "${2:-}" "$1" || return 1
+  clean_tmp
+  log "done ($1)"
+}
+
+finish_worker() {
+  if [[ -n "${BREWAU_OPERATION:-}" ]]; then
+    rm -f "${BREWAU_STATE_DIR}/stop.${BREWAU_OPERATION}" "${BREWAU_STATE_DIR}/brew-group.${BREWAU_OPERATION}"
+  fi
+  clean_tmp
 }
 
 # last-result.json: UTC finished, job, status, reason, and upgraded/failed/blocked
@@ -130,7 +147,10 @@ result_status() {
 write_state() {
   local status="$1" upgraded="$2" reason="${3:-brew-error}" finished
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  result_status "${status}" "${reason}" || return 1
+  case "${reason}" in
+    cancelled | update-interrupted) ;;
+    *) result_status "${status}" "${reason}" || return 1 ;;
+  esac
   {
     echo "finished=${finished}"
     echo "status=${status}"
@@ -379,6 +399,8 @@ protection_versions() {
 }
 
 protect_for_upgrade() {
+  # Finish every protection or rollback step without a cancellable brew group.
+  local BREWAU_OPERATION=""
   local report rc=0 token cause app operation version installed metadata deferred item count
   local file="${BREWAU_STATE_DIR}/pending-protection.json" old='{"items":[]}' next='{"items":[]}'
   report="$(brewau_protect_installed_apps --report-reasons '' /usr/bin/sudo -n)" || rc=$?
@@ -420,18 +442,21 @@ protect_for_upgrade() {
 run_upgrade() {
   local status="ok" greedy="" formulae="" casks="" output json name
   local upgraded="" reason=ok version installed kind item_reason package_greedy enumeration_ok=1
+  local update_rc=0 cask_attempted=0
   result_init || return 1
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
   if ! network_available; then
     log "offline, skipped"
-    log "done (offline)"
-    write_state skipped "" offline
-    clean_tmp
-    return 0
+    finish_skipped offline
+    return
   fi
   [[ "${UPGRADE_GREEDY}" == "1" ]] && greedy="--greedy"
 
   log "brew update"
-  if ! brew_update; then
+  brew_update || update_rc=$?
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
+  if [[ ${update_rc} == 125 ]]; then finish_skipped update-interrupted; return; fi
+  if [[ ${update_rc} != 0 ]]; then
     result_error update brew-error || return 1
     write_state "update-failed" ""
     clean_tmp
@@ -443,6 +468,7 @@ run_upgrade() {
   # dependency, so formulae are skipped rather than risk it.
   local formulae_ok=1
   if ! sync_exclude_pins; then
+    if brewau_stop_requested; then finish_skipped cancelled; return; fi
     log "could not verify UPGRADE_EXCLUDE pins"
     result_error pin brew-error || return 1
     [[ -n "${UPGRADE_EXCLUDE}" ]] && formulae_ok=0
@@ -469,6 +495,7 @@ run_upgrade() {
       fi
     done
   fi
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
   protect_for_upgrade || { protect_rc=$?; [[ ${protect_rc} == 2 ]] || return 1; }
   if [[ ${enumeration_ok} == 1 ]]; then
     if [[ ${formulae_ok} -eq 1 ]]; then
@@ -505,6 +532,7 @@ run_upgrade() {
     enumeration_ok=0
   fi
 
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
   # Keep successful packages when another package fails in the same run.
   for kind in formula cask; do
     if [[ "${kind}" == formula ]]; then
@@ -515,10 +543,12 @@ run_upgrade() {
       package_greedy="${greedy}"
     fi
     for name in ${output}; do
+      if brewau_stop_requested; then break 2; fi
       if [[ "${kind}" == formula ]]; then
         version="$(package_field formulae "${name}" current_version)" || version='null'
         installed=""
       else
+        cask_attempted=1
         version="$(package_field casks "${name}" current_version)" || version='null'
         installed="$(package_field casks "${name}" installed_versions)" || installed='null'
 
@@ -534,6 +564,7 @@ run_upgrade() {
         fi
       else
         log_output <<<"${output}"
+        if brewau_stop_requested; then break 2; fi
         item_reason=brew-error
         if [[ "${kind}" == cask ]] && cask_app_management_error "${name}" "${output}"; then
           item_reason="app-management"
@@ -547,7 +578,8 @@ run_upgrade() {
       fi
     done
   done
-  if [[ -n "${casks}" ]]; then protection_after=1; protect_for_upgrade || { [[ $? == 2 ]] || return 1; }; fi
+  if [[ ${cask_attempted} == 1 ]]; then protection_after=1; protect_for_upgrade || { [[ $? == 2 ]] || return 1; }; fi
+  if brewau_stop_requested; then finish_skipped cancelled "${upgraded}"; return; fi
   # Replace the block list only after a successful outdated query, so offline
   # or failed enumeration cannot accidentally clear a block.
   if [[ ${enumeration_ok} == 1 ]]; then
@@ -559,15 +591,21 @@ run_upgrade() {
   [[ -z "${formulae}${casks}" && "${reason}" == ok ]] && log "everything is up to date"
 
   log "brew cleanup"
-  brew_run cleanup "--prune=${CLEANUP_PRUNE_DAYS}" || { result_error cleanup brew-error || return 1; }
+  if ! brew_run cleanup "--prune=${CLEANUP_PRUNE_DAYS}"; then
+    if brewau_stop_requested; then finish_skipped cancelled "${upgraded}"; return; fi
+    result_error cleanup brew-error || return 1
+  fi
+  if brewau_stop_requested; then finish_skipped cancelled "${upgraded}"; return; fi
   clean_tmp
 
   if ! refresh_snapshot; then
+    if brewau_stop_requested; then finish_skipped cancelled "${upgraded}"; return; fi
     log "could not refresh the GUI snapshot"
     result_error snapshot brew-error || return 1
   fi
 
   result_status ok ok || return 1
+  if brewau_stop_requested; then finish_skipped cancelled "${upgraded}"; return; fi
   write_state "${status}" "${upgraded}" "${reason}" || return 1
   touch "${SELF_UPDATE_DUE}" || log "could not ask for a brewau self-update"
   log "done (${status})"
@@ -578,6 +616,7 @@ run_upgrade() {
 filter_self_update() {
   local json="$1" catalog="$2" current row count i name installed
   installed="$(cat "${BREWAU_ROOT}/share/VERSION" 2>/dev/null)" || installed=""
+  if ! brewau_setup_complete "${installed}"; then printf '%s\n' "${json}"; return 0; fi
   row="$(brewau_self_cask_row "${catalog}")" || row=""
   count="$(plutil -extract casks raw -expect array -o - - <<<"${json}")" || return 1
   for ((i=count-1; i>=0; i--)); do
@@ -612,20 +651,22 @@ refresh_snapshot() {
 }
 
 run_scan() {
-  local BREWAU_JOB="scan" status=ok reason=ok
+  local BREWAU_JOB="scan" status=ok reason=ok update_rc=0
   local LAST_RUN="${BREWAU_STATE_DIR}/last-scan" RESULT
   local RESULT_DEST="${BREWAU_STATE_DIR}/last-scan-result.json"
   result_init || return 1
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
   if ! network_available; then
     log "offline, skipped"
-    log "done (offline)"
-    write_state skipped "" offline
-    clean_tmp
-    return 0
+    finish_skipped offline
+    return
   fi
   if [[ "${UPDATE_HOMEBREW}" == "1" ]]; then
     log "brew update (scan)"
-    if ! brew_update; then
+    brew_update || update_rc=$?
+    if brewau_stop_requested; then finish_skipped cancelled; return; fi
+    if [[ ${update_rc} == 125 ]]; then finish_skipped update-interrupted; return; fi
+    if [[ ${update_rc} != 0 ]]; then
       log "done (update-failed)"
       result_error update brew-error || return 1
       write_state update-failed "" brew-error
@@ -633,7 +674,11 @@ run_scan() {
       return 1
     fi
   fi
-  refresh_snapshot || { result_error snapshot brew-error || return 1; }
+  if ! refresh_snapshot; then
+    if brewau_stop_requested; then finish_skipped cancelled; return; fi
+    result_error snapshot brew-error || return 1
+  fi
+  if brewau_stop_requested; then finish_skipped cancelled; return; fi
   result_status ok ok || return 1
   write_state "${status}" "" "${reason}" || return 1
   clean_tmp
@@ -755,9 +800,14 @@ main() {
     protect_pending >>"${BREWAU_LOG_DIR}/upgrade.log" 2>&1
     return $?
   fi
-  trap clean_tmp EXIT
   local BREWAU_JOB="${1:-upgrade}" RESULT_DEST="${BREWAU_STATE_DIR}/last-result.json"
-  local LAST_RUN="${LAST_RUN}"
+  local LAST_RUN="${LAST_RUN}" operation kind candidate
+  BREWAU_OPERATION=""
+  if operation="$(brewau_running_operation)"; then
+    read -r kind candidate <<<"${operation}"
+    if [[ "${kind}" == "${BREWAU_JOB}" && "${candidate}" == "${PPID}."* ]]; then BREWAU_OPERATION="${candidate}"; fi
+  fi
+  trap finish_worker EXIT
   case "${BREWAU_JOB}" in
     scan) LAST_RUN="${BREWAU_STATE_DIR}/last-scan"; RESULT_DEST="${BREWAU_STATE_DIR}/last-scan-result.json" ;;
     upgrade) ;;

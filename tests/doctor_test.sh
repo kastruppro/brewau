@@ -64,6 +64,10 @@ mkdir -p "${BREWAU_STATE_DIR}" "${BREWAU_LOG_DIR}"
 output="$( (
   HOMEBREW_PREFIX_PATH="${WORK}/self-cask-prefix"
   VERSION=0.10.1
+  BREWAU_ROOT="${WORK}/self-cask-root"
+  mkdir -p "${BREWAU_ROOT}/share"
+  doctor_self_cask_record
+  printf '%s\n' "${VERSION}" >"${BREWAU_ROOT}/share/VERSION.complete"
   stale="${HOMEBREW_PREFIX_PATH}/Caskroom/brewau/.metadata/0.10.0"
   mkdir -p "${stale}"
   printf '{"casks":[{"full_token":"kastruppro/tap/brewau","version":"0.10.1","installed":"0.10.0"}]}' >"${BREWAU_STATE_DIR}/catalog.json"
@@ -71,8 +75,19 @@ output="$( (
   rmdir "${stale}"
   printf 'after repair: %s\n' "$(doctor_self_cask_record)"
 ) )"
-check '[[ "${output}" == *"installed package is 0.10.1"*"sudo brewau self-update"*$'\''\nafter repair: '\'' ]]' \
+check '[[ "${output}" == *"setup did not finish"*"installed package is 0.10.1"*"sudo brewau self-update"*$'\''\nafter repair: '\'' ]]' \
   "doctor detects the stale record and stops reporting it after repair"
+output="$( (
+  HOMEBREW_PREFIX_PATH="${WORK}/locked-prefix"
+  mkdir -p "${HOMEBREW_PREFIX_PATH}/Library/Taps/owner/homebrew-test/.git/refs"
+  touch "${HOMEBREW_PREFIX_PATH}/Library/Taps/owner/homebrew-test/.git/refs/main.lock"
+  pgrep() { return 1; }
+  doctor_git_locks
+  pgrep() { return 0; }
+  printf 'while active: %s\n' "$(doctor_git_locks)"
+) )"
+check '[[ "${output}" == *"no Git process running"*"refs/main.lock"*"bin/brew update-reset"*$'\''\nwhile active: '\'' ]]' \
+  "doctor locates leftover tap locks and suggests the policy-approved repair only after Git exits"
 rm -f "${BREWAU_STATE_DIR}/catalog.json"
 
 echo 'could not protect Docker.app' >"${BREWAU_LOG_DIR}/upgrade.log"
