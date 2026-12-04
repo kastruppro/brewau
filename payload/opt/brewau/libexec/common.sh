@@ -1254,7 +1254,7 @@ brewau_git_locks() {
   local repo
   while IFS= read -r repo; do
     [[ -d "${repo}/.git" && ! -L "${repo}/.git" ]] || continue
-    find "${repo}/.git" -name objects -prune -o -type f -name '*.lock' -print || return 1
+    find "${repo}/.git" -path "${repo}/.git/objects" -prune -o -type f -name '*.lock' -print || return 1
   done < <(brewau_repos)
 }
 

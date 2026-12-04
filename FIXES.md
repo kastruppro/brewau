@@ -77,8 +77,9 @@ exact cause remains unproven.
   finishes app protection, stops at a safe point and releases the operation lock.
 - [x] Record the version after setup succeeds. An unfinished setup stays visible in scans and
   doctor and cannot advance Homebrew's cask record.
-- [x] After a forced refresh, skip the run if Git lock files remain. Doctor lists stale locks
-  and points to the policy-approved update-reset command.
+- [x] After a forced refresh, skip the run if Git lock files remain, including in ref
+  directories named objects. Doctor lists stale locks and points to the policy-approved
+  update-reset command.
 
 ### Open follow-ups
 

@@ -262,19 +262,21 @@ check '[[ -s "${BREWAU_STATE_DIR}/updates.json" ]]' "publishes the snapshot usin
 
 scenario "forced update with Git locks"
 locked_prefix="${WORK}/locked-prefix"
-mkdir -p "${locked_prefix}/.git" "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs"
-touch "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs/main.lock"
+locked_git="${locked_prefix}/Library/Taps/owner/homebrew-test/.git"
+ref_lock="${locked_git}/refs/remotes/origin/objects/feature.lock"
+mkdir -p "${ref_lock%/*}" "${locked_git}/objects"
+touch "${ref_lock}" "${locked_git}/objects/ignored.lock"
 MOCK_UPDATE_RC=125
 MOCK_OUTDATED_FORMULAE=wget
 HOMEBREW_PREFIX_PATH="${locked_prefix}" run
 check '[[ ${RC} == 0 && "${STATUS}" == skipped ]]' "interrupted update is nonfatal"
-check '! called "upgrade --formula wget"' "a leftover tap lock prevents upgrading"
+check '! called "upgrade --formula wget"' "a ref lock under a directory named objects prevents upgrading"
 check '[[ "$(plutil -extract reason raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == update-interrupted ]]' "records the interrupt without an error"
 HOMEBREW_PREFIX_PATH="${locked_prefix}" run_scan >/dev/null 2>&1
 check '[[ $? == 0 && "$(plutil -extract reason raw -o - "${BREWAU_STATE_DIR}/last-scan-result.json")" == update-interrupted ]]' "scans also skip the interrupted refresh"
-rm "${locked_prefix}/Library/Taps/owner/homebrew-test/.git/refs/main.lock"
+rm "${ref_lock}"
 HOMEBREW_PREFIX_PATH="${locked_prefix}" run
-check '[[ ${RC} == 0 && "${STATUS}" == ok ]] && called "upgrade --formula wget"' "a forced timeout without Git locks can continue"
+check '[[ ${RC} == 0 && "${STATUS}" == ok ]] && called "upgrade --formula wget"' "the object store is ignored after the ref lock is removed"
 
 scenario "scan does not install"
 MOCK_OUTDATED_CASKS="postman"
