@@ -32,6 +32,7 @@ Usage: brewau <command>
   restore-shell       undo setup-shell (uninstall does this for every user)
 
 Administrator commands (run with sudo):
+  stop                stop the running scan or upgrade
   config              edit ${BREWAU_CONF} (\$VISUAL, \$EDITOR or nano)
                       and apply it; only applied if it is valid
   config add <KEY> <value>...
@@ -158,6 +159,158 @@ cmd_run() {
     brewau_die "could not start the upgrade: ${err:-launchctl failed}"
   fi
   echo "Upgrade started. Follow it with: brewau log -f"
+}
+
+# Do not follow links or block on special files in _brewau's state directory.
+# 75 means a live holder owns the same flock the agent uses.
+stop_lock_free() {
+  /usr/bin/perl -MFcntl=:DEFAULT,:flock -MErrno=ENOENT,EWOULDBLOCK -e '
+    sysopen(my $lock, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+      or exit($! == ENOENT ? 0 : 1);
+    exit 1 unless -f $lock;
+    exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : $! == EWOULDBLOCK ? 75 : 1);
+  ' "${BREWAU_STATE_DIR}/operation.lock"
+}
+
+stop_operation_json() {
+  /usr/bin/perl -MFcntl=:DEFAULT -e '
+    sysopen(my $file, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+    exit 1 unless -f $file;
+    my $length = read($file, my $data, 8193);
+    defined($length) && $length <= 8192 or exit 1;
+    print $data;
+  ' "${BREWAU_STATE_DIR}/operation.json"
+}
+
+# Find whole private groups whose leaders belong to this launchd job. The worker,
+# the update watchdog's child and sudo can be in separate groups.
+stop_job_members() (
+  set -o pipefail
+  ps -axo pid=,ppid=,pgid=,lstart= | awk -v job="$1" '
+    { parent[$1] = $2; group[$1] = $3; identity[$1] = $0 }
+    END {
+      if (group[job] != job) exit 1
+      for (pid in parent) {
+        if (group[pid] != pid || pid <= 1) continue
+        member = pid
+        while (member > 1 && member != job) member = parent[member]
+        if (member == job) scoped[pid] = 1
+      }
+      for (pid in identity)
+        if (group[pid] in scoped) print identity[pid]
+    }'
+)
+
+# Require a member from the original process snapshot before signaling a group.
+# A vanished group is done, and a reused group ID is skipped.
+stop_live_groups() (
+  set -o pipefail
+  ps -axo pid=,ppid=,pgid=,lstart=,stat= | BREWAU_STOP_MEMBERS="$1" awk '
+    BEGIN {
+      n = split(ENVIRON["BREWAU_STOP_MEMBERS"], rows, "\n")
+      for (i = 1; i <= n; i++) {
+        $0 = rows[i]
+        scoped[$3] = 1
+        started[$1] = $3 FS $4 FS $5 FS $6 FS $7 FS $8
+      }
+    }
+    $3 in scoped && $9 !~ /^Z/ {
+      present[$3] = 1
+      if (started[$1] == $3 FS $4 FS $5 FS $6 FS $7 FS $8) live[$3] = 1
+    }
+    END {
+      for (group in live) print group
+      for (group in present) if (!(group in live)) exit 1
+    }'
+)
+
+stop_launchd_pid() {
+  launchctl print "$1" 2>/dev/null | awk '$1 == "pid" && $2 == "=" {print $3; exit}'
+}
+
+stop_log() {
+  # Drop privileges before opening a file in _brewau's log directory.
+  /usr/bin/sudo -n -u "${BREWAU_USER}" /usr/bin/perl -MFcntl=:DEFAULT -e '
+    sysopen(my $log, $ARGV[0], O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0644) or exit 1;
+    exit 1 unless -f $log;
+    print {$log} "$ARGV[1]\n" or exit 1;
+    close($log) or exit 1;
+  ' "${BREWAU_LOG_DIR}/upgrade.log" "$1"
+}
+
+cmd_stop() {
+  [[ "$(id -u)" -eq 0 ]] || brewau_die "run with sudo: sudo brewau stop"
+  [[ $# -eq 0 ]] || brewau_die "usage: sudo brewau stop"
+  local rc=0 json kind pid candidate domain="" members groups group i
+  stop_lock_free || rc=$?
+  case "${rc}" in
+    0) echo "No brewau job is running."; return 0 ;;
+    75) ;;
+    *) brewau_die "could not check the operation lock" ;;
+  esac
+
+  # Older agents publish neither of these operations in operation.json.
+  if brewau_self_update_running; then brewau_die "self-update must finish before brewau can stop a job"; fi
+  if ps -axww -o uid=,command= | awk -v agent="${BREWAU_LIBEXEC}/brewau-agent" '
+    $1 == 0 && $2 == agent && $3 == "protect" && NF == 3 { found = 1 }
+    $1 == 0 && $2 == "/bin/bash" && $3 == "-p" && $4 == "-c" &&
+      index($0, "source /opt/brewau/libexec/common.sh && brewau_lock_app") { found = 1 }
+    END { exit !found }'; then
+    brewau_die "protect must finish before brewau can stop a job"
+  fi
+
+  json="$(stop_operation_json)" || brewau_die "the operation lock is held, but no launchd job could be verified"
+  kind="$(plutil -extract kind raw -expect string -o - - <<<"${json}" 2>/dev/null)" ||
+    brewau_die "could not identify the running operation"
+  case "${kind}" in
+    protect | self-update) brewau_die "${kind} must finish before brewau can stop a job" ;;
+    scan | upgrade) ;;
+    *) brewau_die "the running operation is not a scan or upgrade" ;;
+  esac
+  if plutil -extract finished raw -o - - <<<"${json}" >/dev/null 2>&1; then
+    brewau_die "the operation lock is held by another operation"
+  fi
+  pid="$(plutil -extract processID raw -expect integer -o - - <<<"${json}" 2>/dev/null)" ||
+    brewau_die "the running ${kind} has no recorded PID"
+  [[ "${pid}" =~ ^[1-9][0-9]+$ ]] || brewau_die "invalid ${kind} PID"
+
+  for candidate in "system/com.kastruppro.brewau.${kind}" system/com.kastruppro.brewau.scheduler; do
+    if [[ "$(stop_launchd_pid "${candidate}")" == "${pid}" ]]; then
+      domain="${candidate}"
+      break
+    fi
+  done
+  [[ -n "${domain}" ]] || brewau_die "the recorded ${kind} PID does not match a running launchd job"
+  members="$(stop_job_members "${pid}")" || brewau_die "could not verify the ${kind} process group"
+  [[ -n "${members}" ]] || brewau_die "the ${kind} exited before it could be stopped"
+
+  [[ "$(stop_launchd_pid "${domain}")" == "${pid}" && "$(stop_operation_json)" == "${json}" ]] ||
+    brewau_die "the running ${kind} changed before it could be stopped"
+
+  # launchd signals its main process. Send TERM to the captured groups as well,
+  # including any worker group that outlives the main process.
+  launchctl kill TERM "${domain}" 2>/dev/null || true
+  groups="$(stop_live_groups "${members}")" || brewau_die "could not reverify the ${kind} process groups"
+  for group in ${groups}; do kill -TERM -- "-${group}" 2>/dev/null || true; done
+  for ((i = 0; i < 20; i++)); do
+    groups="$(stop_live_groups "${members}")" || brewau_die "could not reverify the ${kind} process groups"
+    [[ -n "${groups}" ]] || break
+    sleep 0.25
+  done
+  for group in ${groups}; do kill -KILL -- "-${group}" 2>/dev/null || true; done
+  for ((i = 0; i < 20; i++)); do
+    groups="$(stop_live_groups "${members}")" || brewau_die "could not reverify the ${kind} process groups"
+    if [[ -z "${groups}" ]] && stop_lock_free; then
+      local message="Stopped brewau ${kind} (PID ${pid})."
+      stop_log "$(date '+%Y-%m-%dT%H:%M:%S%z') [stop] ${message}" ||
+        echo "brewau: could not write to upgrade.log" >&2
+      echo "${message}"
+      echo "An interrupted cask upgrade may need: brew reinstall --cask <name>"
+      return 0
+    fi
+    sleep 0.25
+  done
+  brewau_die "could not confirm that the ${kind} stopped and released the operation lock"
 }
 
 cmd_log() {
@@ -633,6 +786,7 @@ case "${1:-}" in
   status) cmd_status ;;
   run) cmd_run ;;
   scan) cmd_run com.kastruppro.brewau.scan ;;
+  stop) shift; cmd_stop "$@" ;;
   log) shift; cmd_log "$@" ;;
   doctor) cmd_doctor ;;
   setup-shell) cmd_setup_shell ;;

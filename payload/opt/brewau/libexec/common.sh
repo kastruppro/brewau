@@ -997,7 +997,51 @@ brewau_replace_literal() {
 # Run brew as the current (_brewau) user with a fully reset environment.
 # Extra NAME=value pairs passed via BREWAU_PASSTHROUGH_ENV are appended.
 brewau_exec_brew() {
-  _brewau_exec_brew "${BREWAU_USER}" "$@"
+  _brewau_exec_brew "${BREWAU_USER}" 0 "$@"
+}
+
+brewau_exec_brew_update() {
+  _brewau_exec_brew "${BREWAU_USER}" 300 update
+}
+
+# Keep the watchdog in the job's group and put brew and its children in their
+# own. Homebrew handles INT during update and releases its flock on exit.
+brewau_bound_update() {
+  /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    use POSIX qw(setpgid WNOHANG WIFEXITED WEXITSTATUS WTERMSIG);
+    use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + shift;
+    my $interrupted = 0;
+    local $SIG{TERM} = sub { $interrupted = 1 };
+    my $pid = fork();
+    die "brewau: could not start brew update: $!\n" unless defined $pid;
+    if (!$pid) {
+      die "brewau: could not isolate brew update: $!\n" unless defined setpgid(0, 0);
+      $SIG{TERM} = $SIG{INT} = "DEFAULT";
+      exec { $ARGV[0] } @ARGV or die "brewau: could not execute brew update: $!\n";
+    }
+    # Either the parent or the child can run first. The child checks before exec.
+    setpgid($pid, $pid);
+    while (!$interrupted && clock_gettime(CLOCK_MONOTONIC) < $deadline) {
+      if (waitpid($pid, WNOHANG) == $pid) {
+        my $status = WIFEXITED($?) ? WEXITSTATUS($?) : 128 + WTERMSIG($?);
+        exit($status == 124 ? 1 : $status);
+      }
+      sleep(0.1);
+    }
+    # Keep the leader unreaped across the grace period so its PID cannot be reused.
+    kill($interrupted ? "TERM" : "INT", -$pid);
+    sleep(2);
+    kill("KILL", -$pid);
+    for (1..20) {
+      exit($interrupted ? 143 : 124) if waitpid($pid, WNOHANG) == $pid;
+      sleep(0.1);
+    }
+    die "brewau: brew update did not exit after KILL\n";
+  ' -- "$@"
 }
 
 brewau_refresh_completions() {
@@ -1012,13 +1056,13 @@ brewau_refresh_completions() {
 # Homebrew permits root only for `brew services`. Root gets its own HOME and
 # temp directory so it never leaves root-owned files where _brewau works.
 brewau_exec_brew_as_root() {
-  _brewau_exec_brew root "$@"
+  _brewau_exec_brew root 0 "$@"
 }
 
 _brewau_exec_brew() {
-  local as="$1" home="${BREWAU_HOME}" tmp="${BREWAU_TMP}" forbidden_taps="${BREWAU_FORBIDDEN_TAPS_CACHE}"
-  local sudo=()
-  shift
+  local as="$1" timeout="$2" home="${BREWAU_HOME}" tmp="${BREWAU_TMP}" forbidden_taps="${BREWAU_FORBIDDEN_TAPS_CACHE}"
+  local sudo=() command=(exec)
+  shift 2
   cd / || exit 1
   # sudo already never lowers the umask below 022; do not rely on its config.
   umask 022
@@ -1030,8 +1074,11 @@ _brewau_exec_brew() {
     tmp="/private/tmp"
     sudo=(/usr/bin/sudo -n)
   fi
+  if [[ "${timeout}" != 0 ]]; then
+    command=(brewau_bound_update "${timeout}")
+  fi
   # shellcheck disable=SC2086
-  exec ${sudo[@]+"${sudo[@]}"} /usr/bin/env -i \
+  "${command[@]}" ${sudo[@]+"${sudo[@]}"} /usr/bin/env -i \
     HOME="${home}" \
     USER="${as}" \
     LOGNAME="${as}" \

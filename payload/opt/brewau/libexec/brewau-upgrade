@@ -35,7 +35,18 @@ log_output() {
 }
 
 brew_run() {
+  if [[ "$1" == update ]]; then
+    (brewau_exec_brew_update)
+    return
+  fi
   (brewau_exec_brew "$@")
+}
+
+brew_update() {
+  local rc=0
+  brew_run update || rc=$?
+  [[ ${rc} == 124 ]] || return "${rc}"
+  log "brew update timed out; continuing with the current tap data"
 }
 
 # last-result.json: UTC finished, job, status, reason, and upgraded/failed/blocked
@@ -420,7 +431,7 @@ run_upgrade() {
   [[ "${UPGRADE_GREEDY}" == "1" ]] && greedy="--greedy"
 
   log "brew update"
-  if ! brew_run update; then
+  if ! brew_update; then
     result_error update brew-error || return 1
     write_state "update-failed" ""
     clean_tmp
@@ -614,7 +625,7 @@ run_scan() {
   fi
   if [[ "${UPDATE_HOMEBREW}" == "1" ]]; then
     log "brew update (scan)"
-    if ! brew_run update; then
+    if ! brew_update; then
       log "done (update-failed)"
       result_error update brew-error || return 1
       write_state update-failed "" brew-error

@@ -61,7 +61,16 @@ All fixed items have tests (`make test`) except where root is needed (noted).
   are reported for manual handling, and dry runs do not change permissions (e233cbd, 10381a1,
   3ce2670).
 
+### Job control
+
+- [x] Bound Homebrew refreshes in upgrades, scans and manual self-updates. After a five-minute
+  timeout the job logs the warning and continues using the current tap data.
+- [x] Add sudo brewau stop to terminate the verified scan or upgrade and check that its operation
+  lock is free. Protect and self-update must finish.
+
 ### Open follow-ups
+
+- Live verify stopping an installed launchd job and resuming it with a new run.
 
 - Live verify pin removal and cask upgrades after installing 0.10.1.
 

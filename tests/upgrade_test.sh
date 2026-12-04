@@ -236,6 +236,23 @@ check '[[ "${STATUS}" == "pin-failed" ]]' "status is pin-failed (got ${STATUS})"
 check '! grep -q "^upgrade --formula" "${CALLS}"' "skips formula upgrades rather than risk excluded ones"
 check '[[ "$(sed -n "s/^upgraded=//p" "${LAST_RUN}")" == "" ]]' "records nothing as upgraded"
 
+scenario "upgrade continues after an update timeout"
+MOCK_UPDATE_RC=124
+MOCK_OUTDATED_FORMULAE=wget
+run
+check '[[ ${RC} -eq 0 && "${STATUS}" == "ok" ]]' "timeout is nonfatal"
+check '[[ "${OUTPUT}" == *"[upgrade] brew update timed out; continuing with the current tap data"* ]]' "logs the timeout"
+check 'called "upgrade --formula wget"' "upgrades with the current tap data"
+check '[[ "$(plutil -extract errors raw -o - "${BREWAU_STATE_DIR}/last-result.json")" == 0 ]]' "leaves the error list empty"
+
+scenario "scan continues after an update timeout"
+MOCK_UPDATE_RC=124
+UPDATE_HOMEBREW=1
+SCAN_OUTPUT="$(run_scan 2>&1)"
+check '[[ $? -eq 0 ]]' "timeout is nonfatal for a scan"
+check '[[ "${SCAN_OUTPUT}" == *"[scan] brew update timed out; continuing with the current tap data"* ]]' "logs the scan timeout"
+check '[[ -s "${BREWAU_STATE_DIR}/updates.json" ]]' "publishes the snapshot using the current tap data"
+
 scenario "scan does not install"
 MOCK_OUTDATED_CASKS="postman"
 UPDATE_HOMEBREW=1

@@ -524,6 +524,30 @@ check "no" "$(newer 0.6.1 0.6.1)" "the same version is not newer"
 check "no" "$(newer 0.6.0 0.6.1)" "an older one is not"
 check "no" "$(newer 0.7.0-beta 0.6.1)" "anything but numbers is never newer"
 
+# --- brewau_bound_update ------------------------------------------------------
+check 7 "$(brewau_bound_update 1 /bin/bash -c 'exit 7'; echo "$?")" "preserves a normal brew error"
+update_lock="${WORK}/brew-update.lock"
+update_interrupt="${WORK}/brew-update.interrupt"
+update_status=0
+brewau_bound_update 0.5 /usr/bin/perl -MFcntl=:flock -e '
+  open(my $lock, ">", $ARGV[0]) or die $!;
+  flock($lock, LOCK_EX) or die $!;
+  $SIG{INT} = sub {
+    open(my $interrupt, ">", $ARGV[1]) or die $!;
+    exit 130;
+  };
+  my $pid = fork();
+  die $! unless defined $pid;
+  $SIG{INT} = "IGNORE" unless $pid;
+  sleep 10;
+' "${update_lock}" "${update_interrupt}" || update_status=$?
+check 124 "${update_status}" "returns a distinct timeout status"
+check yes "$([[ -f "${update_interrupt}" ]] && echo yes)" "lets brew run its interrupt handler"
+check 0 "$(/usr/bin/perl -MFcntl=:flock -e '
+  open(my $lock, "+<", $ARGV[0]) or die $!;
+  exit(flock($lock, LOCK_EX | LOCK_NB) ? 0 : 1);
+' "${update_lock}"; echo "$?")" "releases the unchanged lock file even with an INT-resistant child"
+
 # --- brewau_self_update_running -------------------------------------------------
 BREWAU_SELF_UPDATE_MARKER="${WORK}/self-update.pid"
 running() { brewau_self_update_running && echo yes || echo no; }

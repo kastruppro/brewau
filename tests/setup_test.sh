@@ -494,6 +494,7 @@ UPGRADE_EXCLUDE=""
 brew_as_service() {
   echo "$*" >>"${WORK}/brew-calls"
   case "$1" in
+    update) return "${MOCK_SELF_UPDATE_RC:-0}" ;;
     info) printf '{"casks":[{"version":"%s"%s}]}\n' "${MOCK_AVAILABLE}" "${MOCK_REGISTERED:+,\"installed\":\"${MOCK_REGISTERED}\"}" ;;
   esac
 }
@@ -507,6 +508,11 @@ check "install --cask kastruppro/tap/brewau" "$(self_update)" "a package install
 check "no" "$([[ -e "${BREWAU_STATE_DIR}/self-update-due" ]] && echo yes || echo no)" "the request is used up"
 MOCK_REGISTERED="0.6.1"
 check "upgrade --cask kastruppro/tap/brewau" "$(self_update --now)" "a registered cask is upgraded"
+MOCK_SELF_UPDATE_RC=124
+check "upgrade --cask kastruppro/tap/brewau" "$(self_update --now)" "self-update continues after an update timeout"
+SELF_UPDATE_OUTPUT="$(cmd_self_update --now)"
+check yes "$([[ "${SELF_UPDATE_OUTPUT}" == *"brew update timed out; continuing with the current tap data"* ]] && echo yes)" "logs the self-update timeout"
+unset MOCK_SELF_UPDATE_RC
 MOCK_AVAILABLE="0.6.1"
 check "" "$(self_update --now)" "an up-to-date brewau is left alone"
 MOCK_AVAILABLE="0.7.0"
@@ -526,6 +532,7 @@ printf '{"source":{"tap":"kastruppro/tap"},"uninstall_artifacts":[],"uninstall_f
 repair_cask_as_service() { repair_self_cask_record "$@"; }
 brew_as_service() {
   echo "$*" >>"${WORK}/brew-calls"
+  [[ "$1" != update ]] || return 124
   if [[ "$1" == info ]]; then
     local registered=0.6.0
     [[ ! -d "${cask_meta}/0.6.1" ]] || registered=0.6.1
@@ -537,6 +544,8 @@ MOCK_AVAILABLE="0.6.0"
 : >"${WORK}/brew-calls"
 output="$(cmd_self_update --now 2>&1)"
 check 0 "$?" "repair succeeds with a package version ahead of the tap"
+check yes "$([[ "${output}" == *"brew update timed out; continuing with the current tap data"* ]] && echo yes)" \
+  "record repair continues after a manual refresh times out"
 check yes "$([[ "${output}" == *"updated the Homebrew cask record from 0.6.0 to 0.6.1"* ]] && echo yes)" \
   "self-update verifies the repaired version with Homebrew"
 check "" "$(grep -E '^(install|upgrade|reinstall)' "${WORK}/brew-calls")" \

@@ -57,7 +57,12 @@ console_user() {
 # Runs brew as _brewau with the same environment the policy uses.
 brew_as_service() {
   (cd / && /usr/bin/sudo -n -u "${BREWAU_USER}" /bin/bash -p -c \
-    'source /opt/brewau/libexec/common.sh && brewau_load_config && BREWAU_PASSTHROUGH_ENV=HOMEBREW_NO_AUTO_UPDATE=1 brewau_exec_brew "$@"' brewau "$@")
+    'source /opt/brewau/libexec/common.sh &&
+     brewau_load_config || exit 1
+     BREWAU_PASSTHROUGH_ENV="HOMEBREW_NO_AUTO_UPDATE=1"
+     if [[ "$1" == update ]]; then brewau_exec_brew_update
+     else brewau_exec_brew "$@"
+     fi' brewau "$@")
 }
 
 # Writes `brew info --json=v2 --installed --cask` to a temp file and prints
@@ -591,7 +596,13 @@ cmd_self_update() {
     sync_tap_trust
     brew_as_service tap "${BREWAU_TAP}" || brewau_die "could not tap ${BREWAU_TAP}"
   elif [[ "${now}" == "--now" ]]; then
-    brew_as_service update >/dev/null || log "warning: brew update failed; using ${BREWAU_TAP} as it is"
+    local update_rc=0
+    brew_as_service update >/dev/null || update_rc=$?
+    case "${update_rc}" in
+      124) log "brew update timed out; continuing with the current tap data" ;;
+      0) ;;
+      *) log "warning: brew update failed; using ${BREWAU_TAP} as it is" ;;
+    esac
   fi
   installed="$(cat "${BREWAU_ROOT}/share/VERSION" 2>/dev/null || echo 0)"
   json="$(brew_as_service info --json=v2 --cask "${BREWAU_CASK}")" || brewau_die "could not read ${BREWAU_CASK}"
