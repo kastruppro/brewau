@@ -63,8 +63,16 @@ All fixed items have tests (`make test`) except where root is needed (noted).
 
 ### Job control
 
+Live use on the owner's Mac on 2026-12-01 and 2026-12-04 exposed the self-update setup hang,
+stale Homebrew cask record and stuck refresh addressed below. The original postinstall hang's
+exact cause remains unproven.
+
+- [x] Limit setup to 240 seconds and defer it until after the installer during self-update.
+- [x] Repair a stale Homebrew brewau cask record without reinstalling, after setup succeeds.
+
 - [x] Bound Homebrew refreshes in upgrades, scans and manual self-updates. After a five-minute
-  timeout the job logs the warning and continues using the current tap data.
+  timeout the job logs the warning and continues using the current tap data unless Git locks
+  remain.
 - [x] Make sudo brewau stop request cancellation for the current scan or upgrade. The worker
   finishes app protection, stops at a safe point and releases the operation lock.
 - [x] Record the version after setup succeeds. An unfinished setup stays visible in scans and
@@ -73,6 +81,9 @@ All fixed items have tests (`make test`) except where root is needed (noted).
   and points to the policy-approved update-reset command.
 
 ### Open follow-ups
+
+- Live verify self-update from 0.10.1 to 0.10.2.
+- Determine the root cause of the original postinstall hang.
 
 - Live verify stopping an installed launchd job and resuming it with a new run.
 

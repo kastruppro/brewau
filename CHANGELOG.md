@@ -4,6 +4,24 @@ All notable changes to brewau. The format follows [Keep a Changelog](https://kee
 and versions follow [Semantic Versioning](https://semver.org/). Details of each finding behind
 0.4.0 are in [FIXES.md](FIXES.md).
 
+## [0.10.2] - 2026-12-04
+
+### Added
+
+- `sudo brewau stop` requests a running scan or upgrade to stop at the next safe point;
+  app protection and self-update always finish.
+
+### Fixed
+
+- A self-update could hang in the package's postinstall until macOS stopped it after ten
+  minutes. Setup now has a 240-second limit and runs after the installer during self-update;
+  the exact cause of the observed hang is not proven.
+- A package installed outside Homebrew could leave its brewau cask record at the old version,
+  offering brewau as an update. The record is repaired without reinstalling, only after setup
+  completes.
+- `brew update` could hang indefinitely and block all jobs. Refreshes now have a five-minute
+  limit; if a forced stop leaves Git locks, the run skips upgrades and doctor shows the repair.
+
 ## [0.10.1] - 2026-12-01
 
 ### Fixed

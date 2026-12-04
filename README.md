@@ -187,6 +187,7 @@ brewau restore-shell   # undo setup-shell
 
 brewau config show     # print the configuration
 
+sudo brewau stop       # stop a running scan or upgrade at the next safe point
 sudo brewau config     # edit policy/schedule ($VISUAL, $EDITOR or nano); only applied if it validates
 sudo brewau config add ALLOWED_TAPS openai/tools     # add to a list (and trust the tap)
 sudo brewau config remove ALLOWED_TAPS openai/tools
@@ -291,7 +292,12 @@ Upgrade and scan results are stored in `/opt/brewau/var/state/last-result.json` 
 `/opt/brewau/var/state/last-scan-result.json`, including upgraded, failed and blocked packages
 and an `errors` array of stage and reason. `brewau status` lists errors and blocked casks.
 
+`brew update` has a five-minute limit in upgrades, scans and manual self-updates. After a
+timeout, brewau logs a warning and continues with the current tap data, unless Git was left locked.
+
 ## Troubleshooting
+
+If a cask upgrade was interrupted, run `brew reinstall --cask <name>` if needed.
 
 **`Operation not permitted` when a cask changes its app** (e.g. Parallels:
 `chown: /Applications/Parallels Desktop.app/...: Operation not permitted`). macOS App Management
