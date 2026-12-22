@@ -150,7 +150,7 @@ struct PendingApp: Identifiable {
         if let job = runJob, let line = runHeadline(job: job, succeeded: runSucceeded, result: runResult) { return line }
         if failed { return "Kørsel mislykkedes" }
         if !hasScanned { return "Klar til scanning" }
-        return updates.isEmpty ? "Alt er opdateret" : "\(updates.count) opdateringer klar"
+        return updatesHeadline(updates)
     }
     /// Lets a blocked cask be tried again: root drops the block list, then a new run starts.
     func retryBlocked() async {
@@ -201,8 +201,8 @@ struct PendingApp: Identifiable {
             var snapshot = Snapshot(installed: ready, homebrew: "Ukendt")
             guard ready else { return snapshot }
             do {
-                let text = try String(contentsOf: root.appendingPathComponent("etc/brewau.conf"), encoding: .utf8)
-                snapshot.config = try ScheduleSettings.readConfig(text)
+                let text = try readConfigText(root.appendingPathComponent("etc/brewau.conf"))
+                snapshot.config = ScheduleSettings.readConfig(text)
                 let excluded = Set((configValues(text)["UPGRADE_EXCLUDE"] ?? "").split(separator: " ").map { String($0.split(separator: "/").last ?? "") })
                 if FileManager.default.fileExists(atPath: state.appendingPathComponent("updates.json").path) {
                     snapshot.updates = try BrewData.updates(Data(contentsOf: state.appendingPathComponent("updates.json")), exclusions: excluded)
@@ -377,7 +377,7 @@ struct PendingApp: Identifiable {
             body = "Opdateringen er færdig.\(pending.isEmpty ? "" : " \(pending.count) apps afventer genstart.")"
         case .updatesAvailable:
             guard notificationPreferences.available, !availableUpdates.isEmpty else { return }
-            body = "\(availableUpdates.count) opdateringer er klar til installation."
+            body = "\(updateCount(availableUpdates.count)) er klar til installation."
         }
         if let body { _ = await sendNotification(id: key, title: "brewau", body: body) }
     }

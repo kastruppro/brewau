@@ -87,8 +87,22 @@ when it changes.
 Keep the menu bar app running for notifications and session app restarts. The
 background scheduler checks once per minute, including when the app is closed.
 It catches up after sleep, coalesces missed calendar runs, and records attempts
-before work so a failure waits until the next scheduled occurrence. Scans and
-upgrades share a POSIX file lock. A crash does not leave a permanently held lock.
+before work so a failure waits until the next scheduled occurrence. A planned time
+from before the schedule was changed does not count as missed, so saving a new
+schedule does not start an upgrade at once. The scheduler keeps the schedule it last
+saw, and when that changed, in `state/schedule.json`; other edits to `brewau.conf`, or
+a tool that rewrites the file unchanged, do not affect the schedule. If that file is
+missing or cannot be read or saved, the last run alone decides whether an upgrade is
+due. Scans and upgrades share a POSIX file
+lock. A crash does not leave a permanently held lock. A scan or upgrade asked for by
+hand while the lock is held does not start and leaves one line in `upgrade.log`.
+
+A value in `brewau.conf` that cannot be used falls back as in the shell layer, so the
+scheduler keeps running: an unknown `UPGRADE_MODE` or an invalid entry in
+`UPGRADE_TIMES` disables upgrades, anything else uses its default. The settings window
+shows the values in effect, and **Gem** writes exactly those. Requests from the app
+stay strict: an invalid value is refused. A comment that is not UTF-8 does not stop the
+scheduler or the app, but **Gem** then refuses to rewrite the file.
 
 No apps are force-restarted by default. An allowed app can lose unsaved work.
 Restart detection uses Homebrew's installation timestamps and app artifacts;
@@ -161,9 +175,6 @@ one formatter that flattens control characters, line and paragraph separators, s
 package name or a child's output cannot forge a second, untagged entry. Result files
 are read with a 1 MB limit, at most 500 items per array (`errors` included), and each
 string bounded and flattened as it is parsed.
-
-The original visual prototype remains in `mockup/` for design reference and is
-not included in the installer.
 
 API references: [MenuBarExtra](https://developer.apple.com/documentation/swiftui/menubarextra),
 [SMAppService](https://developer.apple.com/documentation/ServiceManagement/SMAppService),

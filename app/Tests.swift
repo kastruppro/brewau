@@ -30,6 +30,122 @@ import Darwin
         check(!settings.upgradeDue(at: morning.addingTimeInterval(3599), lastAttempt: morning, installedAt: morning), "Not before interval")
         settings.autoUpgrade = false
         check(!settings.upgradeDue(at: afternoon, lastAttempt: morning, installedAt: morning), "Disabled stays disabled")
+
+        // --- a changed schedule starts from the change ---------------------------------
+        // Last run at 04:00; at 15:00 the time is moved to 14:00.
+        var changed = ScheduleSettings()
+        changed.minutes = [840]
+        let lastRun = date("2026-10-22T02:00:00Z"), savedAt = date("2026-10-22T13:00:00Z")
+        func due(_ now: String, last: Date? = lastRun, changedAt: Date?) -> Bool {
+            changed.upgradeDue(at: date(now), lastAttempt: last, installedAt: lastRun, changedAt: changedAt, calendar: calendar)
+        }
+        check(!due("2026-10-22T13:01:00Z", changedAt: savedAt), "A time before the change was not missed")
+        check(!due("2026-10-23T11:59:00Z", changedAt: savedAt), "nor later that night")
+        check(due("2026-10-23T12:00:00Z", changedAt: savedAt), "The new time runs the next day")
+        check(due("2026-10-24T06:00:00Z", changedAt: savedAt), "A run missed during sleep still happens on wake")
+        check(!due("2026-10-22T13:01:00Z", last: nil, changedAt: savedAt), "The same before the first run")
+        check(due("2026-10-22T12:00:00Z", changedAt: date("2026-10-22T12:00:00Z")), "A change at the planned time still runs")
+        check(due("2026-10-22T13:01:00Z", changedAt: nil), "Without a known change the last run decides")
+        changed.mode = "weekly"; changed.weekday = 5
+        check(!due("2026-10-22T13:01:00Z", changedAt: savedAt), "Weekly: the day of the change was not missed")
+        check(due("2026-10-30T06:00:00Z", changedAt: savedAt), "Weekly: next week's run is caught up on wake")
+        changed.mode = "interval"; changed.intervalHours = 4
+        check(!due("2026-10-22T13:01:00Z", changedAt: savedAt), "Interval: a change does not start a run at once")
+        check(!due("2026-10-22T13:59:00Z", changedAt: savedAt), "Interval: not before the next step")
+        check(due("2026-10-22T14:00:00Z", changedAt: savedAt), "Interval: steps still count from the last run")
+        check(due("2026-10-23T06:00:00Z", changedAt: savedAt), "Interval: a run missed during sleep happens on wake")
+
+        // --- when the schedule changed, as the scheduler records it ---------------------
+        let before = ScheduleSettings() // daily at 04:00
+        var after = before
+        after.minutes = [840]
+        let noticed = date("2026-10-22T13:40:00Z"), longAgo = date("2026-10-01T00:00:00Z")
+        let first = ScheduleRecord.next(after: nil, settings: before, configuredAt: savedAt, now: noticed)
+        check(first.changedAt == nil, "The first tick does not know of a change, so a run missed during sleep still happens")
+        check(ScheduleRecord.next(after: first, settings: before, configuredAt: noticed, now: noticed) == first, "Rewriting the file or an unrelated edit is no change")
+        let known = ScheduleRecord.next(after: first, settings: before, configuredAt: longAgo, now: noticed)
+        let late = ScheduleRecord.next(after: known, settings: after, configuredAt: savedAt, now: noticed)
+        check(late.changedAt == savedAt.timeIntervalSince1970, "A save noticed after a long run counts from the save")
+        check(!after.upgradeDue(at: noticed, lastAttempt: lastRun, installedAt: longAgo, changedAt: savedAt, calendar: calendar), "so it does not start an upgrade at once")
+        check(ScheduleRecord.next(after: late, settings: after, configuredAt: noticed, now: noticed) == late, "and is noticed only once")
+        for (label, modified) in [("in the future", date("2027-10-22T13:00:00Z")), ("missing", nil)] as [(String, Date?)] {
+            check(ScheduleRecord.next(after: first, settings: after, configuredAt: modified, now: noticed).changedAt == noticed.timeIntervalSince1970,
+                  "A modification time \(label): the change counts from when it is noticed")
+        }
+        var ahead = late
+        ahead.changedAt = date("2027-10-22T13:00:00Z").timeIntervalSince1970
+        let corrected = ScheduleRecord.next(after: ahead, settings: after, configuredAt: savedAt, now: noticed)
+        check(corrected.changedAt == noticed.timeIntervalSince1970, "A recorded time in the future is set to now")
+        check(ScheduleRecord.next(after: corrected, settings: after, configuredAt: savedAt, now: noticed.addingTimeInterval(60)) == corrected, "once, so upgrades go on")
+        var other = before
+        other.scanMinutes = 15; other.greedy = false; other.updateHomebrew = false; other.weekday = 6; other.intervalHours = 12
+        check(ScheduleRecord.next(after: first, settings: other, configuredAt: savedAt, now: noticed) == first, "Values that do not decide when upgrades run are no change")
+        other = before; other.minutes = [900, 180]
+        var sorted = before; sorted.minutes = [180, 900]
+        check(ScheduleRecord.key(other) == ScheduleRecord.key(sorted), "nor is the order of the times")
+        var variants = [before, after]
+        for change in [{ $0.autoUpgrade = false }, { $0.mode = "weekly" }, { $0.mode = "weekly"; $0.weekday = 6 },
+                       { $0.mode = "interval" }, { $0.mode = "interval"; $0.intervalHours = 12 }] as [(inout ScheduleSettings) -> Void] {
+            var variant = before
+            change(&variant)
+            variants.append(variant)
+        }
+        check(Set(variants.map(ScheduleRecord.key)).count == variants.count, "Every value that decides when upgrades run is a change")
+
+        // The state file around that decision.
+        let recordFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: recordFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: recordFolder) }
+        let recordFile = recordFolder.appendingPathComponent("schedule.json")
+        func changeTime(_ settings: ScheduleSettings, in file: URL, configuredAt: Date? = savedAt) -> Date? {
+            scheduleChangedAt(file, settings: settings, configuredAt: configuredAt, now: noticed)
+        }
+        check(changeTime(before, in: recordFile) == nil, "No state file: no known change")
+        check(changeTime(before, in: recordFile, configuredAt: noticed) == nil, "The next tick reads it back")
+        let precise = savedAt.addingTimeInterval(0.5)
+        check(changeTime(after, in: recordFile, configuredAt: precise) == precise, "A save is found by comparing with the file")
+        check(changeTime(after, in: recordFile, configuredAt: noticed) == precise, "and its exact time is kept")
+        try Data("damaged".utf8).write(to: recordFile)
+        check(changeTime(after, in: recordFile) == nil, "A damaged state file is no known change")
+        check(changeTime(before, in: recordFile) == savedAt, "and is replaced, so the next save is found")
+        // An existing record of another schedule, in a folder that cannot be written to.
+        let readOnly = recordFolder.appendingPathComponent("read-only")
+        let unwritable = readOnly.appendingPathComponent("schedule.json")
+        try FileManager.default.createDirectory(at: readOnly, withIntermediateDirectories: true)
+        check(changeTime(before, in: unwritable) == nil, "The first schedule is recorded")
+        let recorded = try Data(contentsOf: unwritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        let unsaved = changeTime(after, in: unwritable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path)
+        check(try Data(contentsOf: unwritable) == recorded, "The changed schedule could not be saved")
+        check(unsaved == nil, "When the state cannot be saved the last run decides")
+        check(!after.upgradeDue(at: noticed.addingTimeInterval(60), lastAttempt: noticed, installedAt: longAgo, changedAt: nil, calendar: calendar), "which still allows one upgrade per planned time")
+
+        // 14 days of ticks at :40 past the minute, over the end of summer time. `modified` is
+        // what the config file's modification time is at a tick; returns the upgrades started.
+        func simulate(_ settings: ScheduleSettings, awake: (Int) -> Bool = { _ in true }, modified: (Date) -> Date) -> Int {
+            let start = date("2026-10-22T10:00:00Z")
+            var record: ScheduleRecord?, last = lastRun, upgrades = 0
+            for minute in 0..<(14 * 1440) {
+                let now = start.addingTimeInterval(Double(minute * 60 + 40))
+                guard awake(calendar.component(.hour, from: now)) else { continue }
+                let next = ScheduleRecord.next(after: record, settings: settings, configuredAt: modified(now), now: now)
+                record = next
+                if settings.upgradeDue(at: now, lastAttempt: last, installedAt: longAgo,
+                                       changedAt: next.changedAt.map { Date(timeIntervalSince1970: $0) }, calendar: calendar) { last = now; upgrades += 1 }
+            }
+            return upgrades
+        }
+        let hourly = { (now: Date) in Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 3600).rounded(.down) * 3600 + 2) }
+        var weekly = before; weekly.mode = "weekly"
+        var interval = before; interval.mode = "interval"; interval.intervalHours = 4
+        for (label, schedule, expected) in [("daily", before, 14), ("weekly", weekly, 2), ("interval", interval, 84)] {
+            let upgrades = simulate(schedule, modified: hourly)
+            check(upgrades == expected, "14 days with an hourly rewrite, \(label): \(upgrades) upgrades, not \(expected)")
+        }
+        // Asleep at 04:00 and rewritten at every wake, two seconds past 08:00.
+        let onWake = simulate(before, awake: { (8..<23).contains($0) }) { now in calendar.date(bySettingHour: 8, minute: 0, second: 2, of: now)! }
+        check(onWake == 14, "14 days with a rewrite at every wake: \(onWake) upgrades, not 14")
         settings.minutes = [60, 60]
         check(rejects { try settings.validate() }, "Duplicate times rejected")
         settings.minutes = [1440]
@@ -43,17 +159,88 @@ import Darwin
         check(rejects { _ = try ScheduleSettings.decodeRequest(injected) }, "Policy injection rejected")
         check(rejects { _ = try ScheduleSettings.decodeRequest(Data(repeating: 32, count: 8193)) }, "Request size bounded")
         let config = "# Keep me\nALLOWED_TAPS=\"acme/tools\"\nUPGRADE_HOUR=\"08\"\nUPGRADE_MINUTE=\"30\"\n"
-        check(try ScheduleSettings.readConfig(config).minutes == [510], "Legacy schedule migration")
+        check(ScheduleSettings.readConfig(config).minutes == [510], "Legacy schedule migration")
         let replaced = settings.replacingConfig(config)
         check(replaced.contains("ALLOWED_TAPS=\"acme/tools\""), "Policy preserved")
-        check(try ScheduleSettings.readConfig(replaced) == settings, "Config round trip")
-        check(rejects { _ = try ScheduleSettings.readConfig("UPGRADE_TIMES=\"180 nonsense\"") }, "Invalid config times rejected")
+        check(ScheduleSettings.readConfig(replaced) == settings, "Config round trip")
+        // One bad value must not stop every scheduled job: the shell layer warns and falls back,
+        // so the scheduler has to land on the same settings. The expected values are the ones
+        // common.sh itself reads from the same text.
+        let common = FileManager.default.currentDirectoryPath + "/payload/opt/brewau/libexec/common.sh"
+        // One bash process for all texts, each read in a subshell of its own.
+        func shellSettings(_ texts: [String]) throws -> [ScheduleSettings] {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            for (index, text) in texts.enumerated() { try Data(text.utf8).write(to: folder.appendingPathComponent("\(index)")) }
+            let script = """
+                source "$1" || exit 1
+                for ((i = 0; i < $3; i++)); do
+                  (brewau_load_config "$2/$i" 2>/dev/null
+                  printf '%s|' "$AUTO_UPGRADE" "$SCAN_MINUTES" "$UPGRADE_MODE" "$UPGRADE_INTERVAL_HOURS" "$UPGRADE_WEEKDAY" \\
+                    "${UPGRADE_TIMES:-$((10#$UPGRADE_HOUR * 60 + 10#$UPGRADE_MINUTE))}" "$UPDATE_HOMEBREW" "$UPGRADE_GREEDY") || exit 1
+                  echo
+                done
+                """
+            let output = try runCommand("/bin/bash", ["-c", script, "brewau-test", common, folder.path, "\(texts.count)"])
+            return output.split(separator: "\n").map { line in
+                let fields = line.components(separatedBy: "|")
+                return ScheduleSettings(autoUpgrade: fields[0] == "1", scanMinutes: Int(fields[1])!, mode: fields[2], intervalHours: Int(fields[3])!,
+                                        weekday: Int(fields[4])!, minutes: fields[5].split(separator: " ").map { Int($0)! },
+                                        updateHomebrew: fields[6] == "1", greedy: fields[7] == "1")
+            }
+        }
+        let tooManyTimes = (0..<25).map(String.init).joined(separator: " ")
+        let configTexts = ["", "UPGRADE_HOUR=\"24\"", "UPGRADE_HOUR=\"24\"\nUPGRADE_MINUTE=\"30\"", "UPGRADE_HOUR=\"8\"\nUPGRADE_MINUTE=\"60\"",
+                     "UPGRADE_HOUR=\"008\"", "UPGRADE_HOUR=\"+8\"", "UPGRADE_HOUR=\"-1\"", "UPGRADE_HOUR=\"\"", "UPGRADE_HOUR=\"08\"\nUPGRADE_MINUTE=\"09\"",
+                     "SCAN_MINUTES=\"45\"", "SCAN_MINUTES=\"030\"", "SCAN_MINUTES=\"\"", "SCAN_MINUTES=\"30\"",
+                     "UPGRADE_MODE=\"Weekly\"", "UPGRADE_MODE=\"\"", "UPGRADE_MODE=\"monthly\"\nAUTO_UPGRADE=\"1\"", "UPGRADE_MODE=\"weekly\"\nUPGRADE_WEEKDAY=\"8\"",
+                     "UPGRADE_WEEKDAY=\"02\"", "UPGRADE_WEEKDAY=\"0\"", "UPGRADE_WEEKDAY=\"7\"",
+                     "UPGRADE_MODE=\"interval\"\nUPGRADE_INTERVAL_HOURS=\"3\"", "UPGRADE_MODE=\"interval\"", "UPGRADE_INTERVAL_HOURS=\"\"",
+                     "UPGRADE_TIMES=\"180 nonsense\"", "UPGRADE_TIMES=\"nonsense\"\nUPGRADE_HOUR=\"6\"", "UPGRADE_TIMES=\"1440\"", "UPGRADE_TIMES=\"180 0180\"",
+                     "UPGRADE_TIMES=\"0180 900\"", "UPGRADE_TIMES=\"00180\"", "UPGRADE_TIMES=\"180 +5\"", "UPGRADE_TIMES=\"180\t900\"", "UPGRADE_TIMES=\"  \"\nUPGRADE_HOUR=\"6\"",
+                     "UPGRADE_TIMES=\"\(tooManyTimes)\"", "UPGRADE_TIMES=\"180\"\nUPGRADE_HOUR=\"24\"",
+                     "AUTO_UPGRADE=\"\"", "AUTO_UPGRADE=\"maybe\"", "AUTO_UPGRADE=\"0\"", "AUTO_UPGRADE=\"Off\"", "AUTO_UPGRADE=\"YES\"",
+                     "UPGRADE_GREEDY=\"2\"", "UPGRADE_GREEDY=\"no\"", "UPDATE_HOMEBREW=\"sometimes\"", "UPDATE_HOMEBREW=\"false\""]
+        let shellValues = try shellSettings(configTexts)
+        check(shellValues.count == configTexts.count, "common.sh read every config")
+        for (text, expected) in zip(configTexts, shellValues) {
+            let settings = ScheduleSettings.readConfig(text)
+            check(settings == expected, "Config read as in common.sh: \(text.debugDescription) gave \(settings), not \(expected)")
+        }
+        // Saving writes every value the user sees, so both parsers read back exactly that.
+        let savedTexts = zip(configTexts, shellValues).map { $1.replacingConfig($0) }
+        check(savedTexts.map(ScheduleSettings.readConfig) == shellValues, "Saving after a fallback keeps what the app shows")
+        check(try shellSettings(savedTexts) == shellValues, "and the shell layer reads the same")
+        check(!ScheduleSettings.readConfig("UPGRADE_MODE=\"Weekly\"").autoUpgrade, "An unknown mode disables upgrades")
+        var enabledAgain = ScheduleSettings.readConfig("AUTO_UPGRADE=\"1\"\nUPGRADE_TIMES=\"180 nonsense\"")
+        check(!enabledAgain.autoUpgrade && enabledAgain.minutes == [180], "Invalid times disable upgrades and keep the valid ones")
+        enabledAgain.autoUpgrade = true
+        let enabledText = enabledAgain.replacingConfig("AUTO_UPGRADE=\"1\"\nUPGRADE_TIMES=\"180 nonsense\"\n")
+        check(try ScheduleSettings.readConfig(enabledText).autoUpgrade && shellSettings([enabledText])[0].autoUpgrade, "Switching upgrades on in the app lasts")
+        let latin = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try (Data("# p".utf8) + Data([0xE5]) + Data(" Mac\nUPGRADE_HOUR=\"6\"\nAUTO_UPGRADE=\"1\"\n".utf8)).write(to: latin)
+        defer { try? FileManager.default.removeItem(at: latin) }
+        check((try? readConfigText(latin)).map { ScheduleSettings.readConfig($0).minutes } == [360], "A comment that is not UTF-8 does not stop the scheduler")
+        object = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        for (key, value) in ["scanMinutes": 45, "mode": "Weekly", "minutes": [180, 1440], "intervalHours": 3, "weekday": 8] as [String: Any] {
+            var request = object
+            request[key] = value
+            let bytes = try JSONSerialization.data(withJSONObject: request)
+            check(rejects { _ = try ScheduleSettings.decodeRequest(bytes) }, "A request with an invalid \(key) is still refused")
+        }
         let outdated = Data(#"{"formulae":[{"name":"git","installed_versions":["2.50.0"],"current_version":"2.51.0","pinned":true}],"casks":[{"name":"postman","installed_versions":["12.33.3"],"current_version":"12.33.4"}]}"#.utf8)
         let updates = try BrewData.updates(outdated)
         check(updates.count == 2 && updates.first?.blocked == true, "Pinned packages remain visible")
         check(updates.last?.available == "12.33.4", "New cask version")
         check(try BrewData.updates(outdated, exclusions: ["postman"]).allSatisfy(\.blocked), "Exclusions remain visible")
         check(rejects { _ = try BrewData.updates(Data("{}".utf8)) }, "Malformed snapshot rejected")
+        let pinned = updates[0], ready = updates[1]
+        check(updatesHeadline([]) == "Alt er opdateret", "No updates")
+        check(updatesHeadline([ready]) == "1 opdatering klar", "One update in the singular")
+        check(updatesHeadline([ready, ready, ready]) == "3 opdateringer klar", "Several updates")
+        check(updatesHeadline([pinned, ready]) == "1 opdatering klar", "Pinned packages are not counted")
+        check(updatesHeadline([pinned]) == "Alt er opdateret", "Only pinned packages leave nothing to install")
         let catalog = Data(#"{"casks":[{"token":"postman","installed":"12.33.4","installed_time":1792717200,"artifacts":[{"app":["Postman.app"]}]},{"token":"rename","installed":"2","artifacts":[{"app":["Source.app",{"target":"Renamed.app"}]}]},{"token":"bad","artifacts":[{"app":["Bad.app",{"target":"../../Bad.app"}]}]}]}"#.utf8)
         let apps = try BrewData.apps(catalog)
         check(apps.count == 2, "Paths outside Applications rejected")
@@ -464,6 +651,12 @@ import Darwin
         check(runHeadline(job: "upgrade", succeeded: true, result: didUpgrade) == nil, "A clean run needs no headline of its own")
         check(runHeadline(job: "scan", succeeded: false, result: offline) == "Sprunget over – ingen forbindelse", "An offline run stays a skip")
         check(runNotice(job: "scan", succeeded: false, result: offline) == .silent, "and is not notified")
+
+        // --- a request that finds the operation lock busy -----------------------------
+        let busyUpgrade = busyLogLine("upgrade"), busyScan = busyLogLine("scan")
+        check(busyUpgrade?.hasSuffix(" [upgrade] not started: another brewau job is already running") == true, "A manual upgrade that cannot start is logged")
+        check(busyScan?.contains(" [scan] not started: ") == true, "and so is a manual scan")
+        check(busyLogLine("scheduled") == nil, "The every-minute scheduler stays silent")
 
         // --- a one-shot notification survives a permission granted later -------------
         var ledger = OneShotNotice()

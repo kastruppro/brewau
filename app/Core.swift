@@ -219,31 +219,42 @@ struct ScheduleSettings: Codable, Equatable, Sendable {
             throw BrewauError.message("Ugyldig tidsplan. Vælg forskellige tidspunkter og et gyldigt interval.")
         }
     }
-    static func readConfig(_ text: String) throws -> ScheduleSettings {
+    /// Falls back as `brewau_check_config` in common.sh does (which also writes the warning
+    /// to upgrade.log), so one bad value never stops every scheduled job. A mode or
+    /// time that cannot be understood disables upgrades rather than guess when to run them.
+    static func readConfig(_ text: String) -> ScheduleSettings {
         let values = configValues(text)
         var result = ScheduleSettings()
-        func boolean(_ key: String, _ fallback: Bool) -> Bool {
-            guard let value = values[key] else { return fallback }
-            return ["1", "yes", "true", "on"].contains(value.lowercased())
+        func boolean(_ key: String) -> Bool {
+            !["0", "no", "false", "off"].contains(values[key]?.lowercased())
         }
-        result.autoUpgrade = boolean("AUTO_UPGRADE", true)
-        result.greedy = boolean("UPGRADE_GREEDY", true)
-        result.updateHomebrew = boolean("UPDATE_HOMEBREW", true)
-        result.scanMinutes = Int(values["SCAN_MINUTES"] ?? "60") ?? 0
-        result.mode = values["UPGRADE_MODE"] ?? "daily"
-        result.intervalHours = Int(values["UPGRADE_INTERVAL_HOURS"] ?? "1") ?? 0
-        result.weekday = Int(values["UPGRADE_WEEKDAY"] ?? "2") ?? 0
-        if let times = values["UPGRADE_TIMES"], !times.isEmpty {
-            let entries = times.split(separator: " ")
-            result.minutes = entries.compactMap { Int($0) }
-            guard entries.count == result.minutes.count else { throw BrewauError.message("Ugyldige tidspunkter i brewau.conf.") }
-        } else {
-            let hour = Int(values["UPGRADE_HOUR"] ?? "4") ?? -1
-            let minute = Int(values["UPGRADE_MINUTE"] ?? "0") ?? -1
-            guard (0...23).contains(hour), (0...59).contains(minute) else { throw BrewauError.message("Ugyldigt tidspunkt i brewau.conf.") }
-            result.minutes = [hour * 60 + minute]
+        // Only plain digits, as in the shell: Int() alone also takes a sign.
+        func number(_ text: some StringProtocol, digits: Int, below limit: Int) -> Int? {
+            guard (1...digits).contains(text.count), text.allSatisfy({ ("0"..."9").contains($0) }),
+                  let value = Int(text), value < limit else { return nil }
+            return value
         }
-        try result.validate()
+        result.autoUpgrade = boolean("AUTO_UPGRADE")
+        result.greedy = boolean("UPGRADE_GREEDY")
+        result.updateHomebrew = boolean("UPDATE_HOMEBREW")
+        if let value = values["SCAN_MINUTES"] {
+            result.scanMinutes = ["15", "30", "60", "360", "720", "1440"].contains(value) ? Int(value)! : 60
+        }
+        if let value = values["UPGRADE_MODE"] {
+            if ["daily", "weekly", "interval"].contains(value) { result.mode = value } else { result.autoUpgrade = false }
+        }
+        if let value = values["UPGRADE_INTERVAL_HOURS"] {
+            result.intervalHours = ["1", "2", "4", "6", "12", "24"].contains(value) ? Int(value)! : 24
+        }
+        if let value = values["UPGRADE_WEEKDAY"], ["1", "2", "3", "4", "5", "6", "7"].contains(value) { result.weekday = Int(value)! }
+        var times: [Int] = []
+        for entry in (values["UPGRADE_TIMES"] ?? "").split(whereSeparator: \.isWhitespace) {
+            if let time = number(entry, digits: 4, below: 1440), times.count < 24, !times.contains(time) { times.append(time) }
+            else { result.autoUpgrade = false }
+        }
+        let hour = number(values["UPGRADE_HOUR"] ?? "4", digits: 2, below: 24) ?? 4
+        let minute = number(values["UPGRADE_MINUTE"] ?? "0", digits: 2, below: 60) ?? 0
+        result.minutes = times.isEmpty ? [hour * 60 + minute] : times
         return result
     }
     static func decodeRequest(_ data: Data) throws -> ScheduleSettings {
@@ -285,12 +296,21 @@ struct ScheduleSettings: Codable, Equatable, Sendable {
         }
         return nil
     }
-    func upgradeDue(at now: Date, lastAttempt: Date?, installedAt: Date, calendar: Calendar = .current) -> Bool {
+    /// `changedAt` is when this schedule was chosen, if known (see `ScheduleRecord`). A planned
+    /// time before that belongs to another schedule, so it does not count as missed.
+    func upgradeDue(at now: Date, lastAttempt: Date?, installedAt: Date, changedAt: Date? = nil, calendar: Calendar = .current) -> Bool {
         guard autoUpgrade else { return false }
         let last = lastAttempt ?? installedAt
-        if mode == "interval" { return now.timeIntervalSince(last) >= Double(intervalHours * 3600) }
-        guard let occurrence = latestOccurrence(at: now, calendar: calendar) else { return false }
-        return occurrence > last
+        let planned: Date
+        if mode == "interval" {
+            let step = Double(intervalHours * 3600), elapsed = now.timeIntervalSince(last)
+            guard elapsed >= step else { return false }
+            planned = last.addingTimeInterval((elapsed / step).rounded(.down) * step)
+        } else {
+            guard let occurrence = latestOccurrence(at: now, calendar: calendar), occurrence > last else { return false }
+            planned = occurrence
+        }
+        return changedAt.map { planned >= $0 } ?? true
     }
     var summary: String {
         guard autoUpgrade else { return "Manuel opdatering" }
@@ -300,6 +320,53 @@ struct ScheduleSettings: Codable, Equatable, Sendable {
         return mode == "weekly" ? "Hver \(weekdays[weekday - 1]) kl. \(times)" : "Hver dag kl. \(times)"
     }
 }
+
+/// The schedule the scheduler last saw, and when it changed. brewau.conf's own modification
+/// time cannot tell: a tool that rewrites the file, or an edit to another setting, moves it too.
+struct ScheduleRecord: Codable, Equatable, Sendable {
+    var schedule: String
+    /// Seconds since 1970; nil when the schedule was already there at the first look.
+    var changedAt: Double?
+
+    /// Only what decides when upgrades run, so a weekday nobody uses is no change.
+    static func key(_ settings: ScheduleSettings) -> String {
+        guard settings.autoUpgrade else { return "off" }
+        if settings.mode == "interval" { return "interval \(settings.intervalHours)" }
+        let times = settings.minutes.sorted().map(String.init).joined(separator: " ")
+        return settings.mode == "weekly" ? "weekly \(settings.weekday) at \(times)" : "daily at \(times)"
+    }
+    /// A change can be noticed long after it was made, because the scheduler waits for the
+    /// operation lock, so it counts from the file's modification time. A time that is missing
+    /// or in the future (the clock was set back) becomes now, which skips one run at most.
+    static func next(after previous: ScheduleRecord?, settings: ScheduleSettings, configuredAt: Date?, now: Date) -> ScheduleRecord {
+        let schedule = key(settings), now = now.timeIntervalSince1970
+        guard let previous else { return ScheduleRecord(schedule: schedule, changedAt: nil) }
+        guard previous.schedule == schedule else {
+            return ScheduleRecord(schedule: schedule, changedAt: min(configuredAt?.timeIntervalSince1970 ?? now, now))
+        }
+        return ScheduleRecord(schedule: schedule, changedAt: previous.changedAt.map { min($0, now) })
+    }
+}
+
+/// Keeps the record in `file` and returns when the schedule changed, or nil if that is not
+/// known; then the last run alone decides. That is also the answer when the record cannot be
+/// saved: the same change would look new at every tick and could hold upgrades back for good.
+func scheduleChangedAt(_ file: URL, settings: ScheduleSettings, configuredAt: Date?, now: Date) -> Date? {
+    let previous = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(ScheduleRecord.self, from: $0) }
+    let record = ScheduleRecord.next(after: previous, settings: settings, configuredAt: configuredAt, now: now)
+    if record != previous {
+        do { try writeJSON(record, to: file) } catch {
+            BrewauLog.agent.error("the schedule state could not be saved")
+            return nil
+        }
+    }
+    return record.changedAt.map { Date(timeIntervalSince1970: $0) }
+}
+
+/// For reading only. The shell accepts any bytes in a comment, so text that is not UTF-8 must
+/// not stop the scheduler; a value with a damaged character falls back like any other. Never
+/// write this text back: the damaged characters are replaced in it.
+func readConfigText(_ url: URL) throws -> String { String(decoding: try Data(contentsOf: url), as: UTF8.self) }
 
 func configValues(_ text: String) -> [String: String] {
     var values: [String: String] = [:]
@@ -750,6 +817,22 @@ func runHeadline(job: String, succeeded: Bool, result: RunResult?) -> String? {
         return job == "scan" ? "Scanningen mislykkedes" : "Opdateringen mislykkedes"
     }
     return result?.danishHeadline
+}
+
+/// "1 opdatering" or "3 opdateringer".
+func updateCount(_ count: Int) -> String { count == 1 ? "1 opdatering" : "\(count) opdateringer" }
+
+/// The headline when the last run needs none of its own. Pinned and excluded packages stay in
+/// the list, but **Opdater alle** does not install them, so they are not counted as ready.
+func updatesHeadline(_ updates: [PackageUpdate]) -> String {
+    let ready = updates.filter { !$0.blocked }.count
+    return ready == 0 ? "Alt er opdateret" : "\(updateCount(ready)) klar"
+}
+
+/// The upgrade.log line for a job that found the operation lock held, or nil for the
+/// scheduler: it tries again every minute and would fill the log during a long upgrade.
+func busyLogLine(_ command: String) -> String? {
+    command == "scheduled" ? nil : brewauLogLine(command, "not started: another brewau job is already running")
 }
 
 /// A result belongs to a run only if it was published for that job, no earlier than the run

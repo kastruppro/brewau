@@ -16,6 +16,7 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
                 let data = FileHandle.standardInput.readData(ofLength: 8193)
                 let settings = try ScheduleSettings.decodeRequest(data)
                 try withFileLock(root.appendingPathComponent("etc/settings.lock").path) {
+                    // Strict, unlike the readers: damaged text must not be written back.
                     let existing = try String(contentsOf: config, encoding: .utf8)
                     let changed = settings.replacingConfig(existing)
                     try Data(changed.utf8).write(to: config, options: .atomic)
@@ -41,9 +42,11 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
                 guard let user = getpwuid(getuid()), String(cString: user.pointee.pw_name) == "_brewau" else {
                     throw BrewauError.message("This command must run as _brewau.")
                 }
-                try withFileLock(state.appendingPathComponent("operation.lock").path, nonblocking: true) {
+                let ran: Void? = try withFileLock(state.appendingPathComponent("operation.lock").path, nonblocking: true) {
                     try perform(CommandLine.arguments[1])
                 }
+                // launchd sends stdout to upgrade.log.
+                if ran == nil, let line = busyLogLine(CommandLine.arguments[1]) { print(line) }
             case "protect":
                 // Root, started by the menu bar app through sudo, so macOS checks the lock and
                 // pin against the user's App Management grant for brewau.app. Holding the
@@ -105,14 +108,18 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
         }
     }
     static func perform(_ request: String) throws {
-        let settings = try ScheduleSettings.readConfig(String(contentsOf: config, encoding: .utf8))
+        let settings = ScheduleSettings.readConfig(try readConfigText(config))
         var kind = request
         let now = Date()
         if request == "scheduled" {
             let installedAt = (try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent("etc/installed").path)[.creationDate] as? Date) ?? now
+            // Read after the settings: a save in between is then dated by the next tick, not missed.
+            let configuredAt = try? FileManager.default.attributesOfItem(atPath: config.path)[.modificationDate] as? Date
+            // At every tick, also with upgrades off, so a later change is seen as one.
+            let changedAt = scheduleChangedAt(state.appendingPathComponent("schedule.json"), settings: settings, configuredAt: configuredAt, now: now)
             let lastUpgrade = timestamp("upgrade-attempt")
             let lastScan = timestamp("scan-attempt")
-            if settings.upgradeDue(at: now, lastAttempt: lastUpgrade, installedAt: installedAt) {
+            if settings.upgradeDue(at: now, lastAttempt: lastUpgrade, installedAt: installedAt, changedAt: changedAt) {
                 kind = "upgrade"
             } else if lastScan == nil || now.timeIntervalSince(lastScan!) >= Double(settings.scanMinutes * 60) {
                 kind = "scan"
