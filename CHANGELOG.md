@@ -4,6 +4,65 @@ All notable changes to brewau. The format follows [Keep a Changelog](https://kee
 and versions follow [Semantic Versioning](https://semver.org/). Details of each finding behind
 0.4.0 are in [FIXES.md](FIXES.md).
 
+## [Unreleased]
+
+### Added
+
+- `brewau doctor` reports an app that an interrupted run left in staging.
+- `brewau doctor` and setup warn when an official or allowed tap is not fetched from its default
+  GitHub address.
+
+### Changed
+
+- Cask fonts are installed in `/Library/Fonts`, for all users, instead of `_brewau`'s home.
+  `HOMEBREW_CASK_OPTS` in `/etc/homebrew/brew.env` is kept; run `sudo brewau reload` after
+  changing it.
+- `sudo brewau config set` of `UPGRADE_HOUR` or `UPGRADE_MINUTE` clears `UPGRADE_TIMES`, which
+  overrode them.
+- `brewau run` says that a scan or upgrade was requested, and that it does not start while another
+  job is running. The log gets a line when that happens.
+- `sudo brewau trust-app` does not run while another setup command does.
+- For maintainers: `make tap` no longer rebuilds, and requires a signed, stapled package identical
+  to the uploaded one. `make notarize` uses the shared notarize script (`NOTARY_AUTH` is gone).
+  The design mockup and its make targets are removed.
+
+### Fixed
+
+- Setup, repair and uninstall no longer stop at hard-linked files in Homebrew; each name gets its
+  own copy. They still stop if such a file is open for writing, naming the program, or belongs to
+  another account and may not safely be copied.
+- An app could be lost if brewau was stopped while securing it. `sudo brewau repair` and
+  uninstall now put it back, in its own folder.
+- Apps with two dots in their name, such as `0 A.D..app`, can be protected.
+- Retrying a failed first install is no longer treated as a repair, which could mark apps
+  untrusted.
+- A self-update waits up to 30 minutes, not 10 seconds, for running jobs before finishing setup.
+- One unusable schedule value in `brewau.conf`, or a comment that is not UTF-8, no longer stops
+  all scheduled jobs.
+- Saving a new schedule no longer starts an upgrade at once for a time that had already passed.
+- `sudo brewau config` no longer overwrites a schedule saved in the app while you were editing;
+  your version is kept in a file it names.
+- `brewau doctor` no longer reports errors for users who cannot read sudoers, under `sudo`, or
+  after skipped and App Management-blocked runs.
+- `brewau doctor` fails when no scheduled run has completed for 48 hours (8 days if weekly), even
+  if runs are being skipped, and when `brew update` was interrupted. Its missed-run hint shows the
+  times in `UPGRADE_TIMES`.
+- The menu headline counts only updates that **Opdater alle** installs.
+
+### Security
+
+- Capital letters and a cask's former names no longer get past the block on an unprotected or
+  untrusted app. While an app is unprotected, brew refuses names it cannot look up and says how
+  to proceed.
+- Casks with apps outside `/Applications` were not checked. brew now refuses to upgrade,
+  reinstall or uninstall them, scheduled runs report `protect-failed`, and the log says how to
+  move them.
+- Package bans: `HOMEBREW_FORBIDDEN_*` lines in `/etc/homebrew/brew.env` are no longer overridden
+  by brewau's lists (run `sudo brewau reload` after changing them), and capitals or a
+  `homebrew/core/` or `homebrew/cask/` prefix no longer make a ban miss. `brewau config` warns
+  when a removed ban still applies.
+- `brew update-reset` waits for running brewau jobs.
+
 ## [0.10.2] - 2026-12-04
 
 ### Added

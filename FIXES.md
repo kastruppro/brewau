@@ -102,6 +102,74 @@ exact cause remains unproven.
 - Doctor's sudoers scan is lexical: aliases can cause false positives and UID or netgroup grants can escape it.
 - The worktree post-start hook copies `build/` (444 MB) into every worktree.
 
+## 2026-12-22: whole-repo audit
+
+Audit of `cd85048`. All 20 findings are handled. Tested with mocks and fixtures only; nothing was
+run against the real system.
+
+- [x] 1. Hard-linked files stopped setup, repair and uninstall: each gets its own copy; open for
+  writing or unsafe to copy still refuses.
+- [x] 2. `make tap` rebuilt the package after the upload: it only checks and uses the built one,
+  and compares it with the uploaded asset.
+- [x] 3. One bad schedule value stopped all scheduled jobs: the app falls back as the shell does.
+- [x] 4. Capital letters and old cask names passed the untrusted-app check: both are matched.
+- [x] 5. Cask apps outside `/Applications` were skipped: they are refused, with guidance.
+- [x] 6. A killed setup could lose an app: interrupted staging is restored, and doctor reports it.
+- [x] 7. Package bans could silently do nothing: administrator lines are kept and names normalised.
+- [x] 8. A trusted tap name could point anywhere: setup and doctor warn.
+- [x] 9. `sudo brewau config` could undo a schedule saved in the app: compare and install under
+  `settings.lock`.
+- [x] 10. Saving a schedule could start an upgrade at once: times before the change do not count.
+- [x] 11. `UPGRADE_HOUR` did nothing after the app saved: `config set` clears `UPGRADE_TIMES`.
+- [x] 12. Doctor reported errors on a healthy Mac: corrected, and it now counts completed runs.
+- [x] 13. `brew update-reset` did not wait for the nightly job: it takes the lock.
+- [x] 14. Self-update gave up on the lock after 10 seconds: it waits up to 1800.
+- [x] 15. A retried first install counted as a repair: sudoers is written after the app check.
+- [x] 16. `brewau run` claimed an upgrade had started: reworded, and the agent logs a busy lock.
+- [x] 17. `make notarize` bypassed the shared script: it calls it.
+- [x] 18. The menu headline counted pinned packages: it counts installable ones.
+- [x] 19. Font casks installed into `_brewau`'s home: they go to `/Library/Fonts`.
+- [x] 20. The design mockup was in main: removed.
+
+### Follow-ups from the audit
+
+Before the next release:
+
+- [ ] Test on a real Mac: install or upgrade over 0.10.2 with hard-linked kegs, install a font
+  cask, move an app back from `~/Applications`, uninstall, `make notarize` and `make tap`.
+
+Known gaps:
+
+- [ ] A changed app can still be recorded as trusted if brewau is killed between cleaning staging
+  and the signature check, or if a job runs before the repair (older than this audit). Do not
+  write the untrusted mark before locking: every kill in that window would leave a good app
+  needing `trust-app`. Instead, `brewau_record_app` must not silently replace a recorded Team ID
+  with another one or with `-`; first decide how a real cask upgrade with a new Team ID passes.
+- [ ] The scheduler dates a schedule change by the config's modification time, so a deployed file
+  that keeps an old time can start one upgrade at once. Use the change time (ctime).
+- [ ] The agent's `timestamp()` accepts future values: an attempt stamped while the clock was
+  ahead holds upgrades back until that date.
+- [ ] A skipped run while the clock is behind drops a valid `completed=` in `brewau-upgrade`, and
+  doctor reports thousands of days until a run completes.
+- [ ] `add_own_tap_once` writes `brewau.conf` without `settings.lock`.
+- [ ] An unquoted config value with a trailing space is read differently by the app (trimmed) and
+  the shell (kept).
+- [ ] Preference panes, Quick Look plug-ins and screen savers from casks still go to `_brewau`'s
+  home.
+- [ ] The app's text for `protect-failed` always says `/Applications`, also for an app elsewhere.
+- [ ] Uninstall refuses a cask app holding a multiply linked file that `_brewau` does not own.
+- [ ] The mode journal records only the permission bits (`stat -f %Lp`), so set-ID and sticky
+  bits of group- or world-writable entries are not restored at uninstall.
+- [ ] A skipped (offline) run with a standing App Management block gets doctor's generic "offline
+  or stopped" text.
+- [ ] The time the name lookup in `brew-policy` takes while an app is unprotected is not measured.
+- [ ] The policy lookup can miss an unprotected app if an allowed third-party tap renamed its cask
+  and an official cask has the same old name.
+- [ ] If `state/schedule.json` is missing or cannot be saved when a new schedule is saved, one
+  upgrade can start early.
+- [ ] Repair can bring back an app that was deleted after a crash. Deliberate: preferred over
+  risking the only copy.
+
 ## Fixed
 
 ### Security

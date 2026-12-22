@@ -7,10 +7,12 @@ ROOT := $(BUILD)/root
 #   make release INSTALLER_IDENTITY="Developer ID Installer: Jane Doe (TEAMID)"
 INSTALLER_IDENTITY ?= Developer ID Installer: Tobias Jul Kastrup (5W98EXLE44)
 NOTARY_PROFILE ?= kastruppro-notary
-# Submits, staples and verifies the package. Called as: $(NOTARIZE) --profile <profile> <pkg>
+# Shared script that submits, staples and assesses; it only takes a keychain profile.
 NOTARIZE ?= $(HOME)/CODE/_scripts/notarize.sh
 # Checkout of github.com/kastruppro/homebrew-tap, updated by `make tap`.
 TAP_DIR ?= ../homebrew-tap
+# Where releases are downloaded from, as in the cask's url; `make tap` checks the upload there.
+RELEASE_URL ?= https://github.com/kastruppro/brewau/releases/download
 APPLICATION_IDENTITY ?= Developer ID Application: Tobias Jul Kastrup (5W98EXLE44)
 CODESIGN_IDENTITY ?= -
 CODESIGN_TIMESTAMP ?= --timestamp=none
@@ -18,7 +20,7 @@ CODESIGN_TIMESTAMP ?= --timestamp=none
 UNSIGNED_PKG := $(BUILD)/brewau-$(VERSION)-unsigned.pkg
 SIGNED_PKG := $(BUILD)/brewau-$(VERSION).pkg
 
-.PHONY: all stage pkg sign notarize release tap test lint install uninstall clean mockup mockup-check mockup-previews app agent app-check
+.PHONY: all stage pkg sign notarize release tap test lint install uninstall clean app agent app-check
 
 all: pkg
 
@@ -42,20 +44,6 @@ app-check:
 	xcrun swiftc -parse-as-library -target arm64-apple-macos14.0 -module-cache-path "$(BUILD)/swift-module-cache" \
 		app/Core.swift app/Completions.swift app/Tests.swift -o "$(BUILD)/app-tests"
 	"$(BUILD)/app-tests"
-
-# Standalone design prototype; deliberately excluded from the installer.
-mockup:
-	mkdir -p "$(BUILD)/brewau Mockup.app/Contents/MacOS"
-	xcrun swiftc -parse-as-library -target arm64-apple-macos14.0 -module-cache-path "$(BUILD)/swift-module-cache" \
-		mockup/BrewauMockup.swift -o "$(BUILD)/brewau Mockup.app/Contents/MacOS/brewau-mockup"
-	cp mockup/Info.plist "$(BUILD)/brewau Mockup.app/Contents/Info.plist"
-	codesign --force --sign - "$(BUILD)/brewau Mockup.app"
-
-mockup-check: mockup
-	"$(BUILD)/brewau Mockup.app/Contents/MacOS/brewau-mockup" --self-check
-
-mockup-previews: mockup
-	"$(BUILD)/brewau Mockup.app/Contents/MacOS/brewau-mockup" --render mockup/previews
 
 stage: app agent
 	rm -rf $(ROOT)
@@ -89,15 +77,26 @@ sign: pkg
 	pkgutil --check-signature $(SIGNED_PKG)
 
 notarize: sign
-	"$(NOTARIZE)" --profile "$(NOTARY_PROFILE)" $(SIGNED_PKG)
+	"$(NOTARIZE)" --profile "$(NOTARY_PROFILE)" "$(SIGNED_PKG)"
 
 # install.sh downloads releases/latest/download/brewau.pkg, so upload that name.
 release: notarize
 	cp $(SIGNED_PKG) $(BUILD)/brewau.pkg
 	@echo "Release ready: upload $(SIGNED_PKG) and $(BUILD)/brewau.pkg to GitHub release v$(VERSION)"
 
-# Points the tap's brewau cask at this release; push the tap after the upload.
-tap: release
+# Points the tap's brewau cask at the uploaded release; push the tap after this.
+# No prerequisites: rebuilding would give the cask the checksum of a package nobody uploaded.
+tap:
+	@test -f "$(SIGNED_PKG)" || { echo "tap: $(SIGNED_PKG) is missing; run 'make release' and upload it first" >&2; exit 1; }
+	@signature="$$(pkgutil --check-signature "$(SIGNED_PKG)")" && \
+		case "$$signature" in *"Developer ID Installer: "*) ;; *) false ;; esac || \
+		{ echo "tap: $(SIGNED_PKG) is not signed with a Developer ID Installer certificate" >&2; exit 1; }
+	@xcrun stapler validate "$(SIGNED_PKG)" || { echo "tap: $(SIGNED_PKG) is not stapled" >&2; exit 1; }
+	@# A later `make release` also gives a signed, stapled package, so compare with the upload.
+	@asset="$$(mktemp "$(BUILD)/release-asset.XXXXXX")" || exit 1; trap 'rm -f "$$asset"' EXIT; \
+		url="$(RELEASE_URL)/v$(VERSION)/brewau-$(VERSION).pkg"; \
+		curl -fsSL -o "$$asset" "$$url" || { echo "tap: could not download $$url; upload it first" >&2; exit 1; }; \
+		cmp -s "$(SIGNED_PKG)" "$$asset" || { echo "tap: $(SIGNED_PKG) is not the uploaded package at $$url" >&2; exit 1; }
 	scripts/update-tap $(SIGNED_PKG) $(VERSION) $(TAP_DIR)
 
 test:

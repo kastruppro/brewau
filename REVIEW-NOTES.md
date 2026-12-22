@@ -40,3 +40,20 @@ reported again as new bugs. Add evidence when an entry changes.
   already change ACLs on `/Applications` apps (administrators, root, MDM agents) could add an
   entry, and an identical entry an administrator set on purpose cannot be told apart from
   brewau's old pin. Mixed ACLs are left alone and reported. Do not report this window as new.
+
+- **A changed app can be recorded as trusted after an interrupted run** (audit follow-up
+  2026-12-22, also reproduced on `cd85048`). Known and still open: if brewau is killed between
+  cleaning staging and the signature check, or a job runs before the repair, `brewau_record_app`
+  records the app's current signature. Writing the untrusted mark before locking was rejected,
+  because every kill in that window would leave a good app needing `trust-app`. Tracked in
+  FIXES.md; do not report it as new.
+
+- **Repair can bring back an app deleted after a crash** (review of the audit fixes, 2026-12-22).
+  If brewau was killed while placing the fresh copy and someone then deleted the app, the original
+  still in staging is restored. Deliberate: preferred over risking the only copy.
+
+- **The open-file check does not see a closed writable mapping** (review of the audit fixes,
+  2026-12-22). A program that maps a hard-linked file for shared writing and then closes the
+  descriptor is not reported by the `lsof` check, which looks for descriptors open for writing.
+  Its later writes go to the old inode and are missing from the copy. Accepted limit of the
+  check; do not report it as new.

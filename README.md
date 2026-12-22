@@ -342,14 +342,20 @@ make app                   # build/brewau.app (development signature)
 make pkg                   # unsigned build/brewau-<version>-unsigned.pkg
 make install               # install this checkout locally (sudo)
 
-# one-time: store notarization credentials
-xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <TEAMID>
-
-make release INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)" NOTARY_PROFILE=<profile>
-# NOTARIZE=<script> replaces the maintainer's own notarization script (see the Makefile)
+make release               # build, sign, notarize and staple build/brewau-<version>.pkg
 # upload build/brewau-<version>.pkg and build/brewau.pkg to GitHub release v<version>
 make tap TAP_DIR=../homebrew-tap   # point the cask at the release; then push the tap
 ```
+
+`make release` notarizes with `~/CODE/_scripts/notarize.sh` (set `NOTARIZE` to use another
+script; it is called as `<script> --profile <name> <pkg>`) and the `notarytool` keychain
+profile `kastruppro-notary` (`NOTARY_PROFILE`), which must already be in the keychain. That
+script only accepts the brewau release team's signature, so forks need their own, and set
+`APPLICATION_IDENTITY` and `INSTALLER_IDENTITY`. `make tap` builds nothing: it uses the package
+`make release` left in `build/`, and refuses one that is missing, unsigned or not stapled. It also
+downloads `brewau-<version>.pkg` from the release and stops if it is not there yet or differs from
+the local package, for example after another `make release`. Forks set `RELEASE_URL` (the part
+before `/v<version>/`) and change the cask's `url` to match.
 
 The package installs `/Applications/brewau.app`, the native helper and four
 LaunchDaemons (scheduler, manual scan, manual upgrade, self-update). Existing configuration
