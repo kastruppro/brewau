@@ -57,6 +57,7 @@ EOF
 
 ok() { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; FAILED=1; }
+note() { echo "  - $*"; }
 
 in_users_group() {
   case " $(id -Gn "${1:-$(id -un)}" 2>/dev/null) " in *" ${BREWAU_USERS_GROUP} "*) return 0 ;; esac
@@ -152,13 +153,15 @@ cmd_status() {
 }
 
 cmd_run() {
-  local err label="${1:-${BREWAU_LABEL}}"
+  local err label="${1:-${BREWAU_LABEL}}" job=upgrade name=Upgrade
+  if [[ "${label}" == *.scan ]]; then job=scan name=Scan; fi
   in_users_group || brewau_die "$(id -un) is not in ${BREWAU_USERS_GROUP}; ask an administrator to run: sudo brewau allow-user $(id -un)"
   if ! err="$(/usr/bin/sudo -n /bin/launchctl kickstart "system/${label}" 2>&1)"; then
     brewau_daemon_loaded || brewau_die "the upgrade daemon is not loaded; run: sudo brewau reload"
-    brewau_die "could not start the upgrade: ${err:-launchctl failed}"
+    brewau_die "could not start the ${job}: ${err:-launchctl failed}"
   fi
-  echo "Upgrade started. Follow it with: brewau log -f"
+  # launchd accepts the request; the agent still does nothing if the lock is held.
+  echo "${name} requested. It does not start if another brewau job is running. Follow it with: brewau log -f"
 }
 
 # Do not follow links or block on special files in _brewau's state directory.
@@ -264,10 +267,20 @@ doctor_account() {
   fi
 }
 
+# Reports that sudoers could not be inspected: a failure for anyone who can use
+# root, otherwise only a check that was not made.
+doctor_sudoers_unread() {
+  if [[ "$(id -u)" == 0 ]] || sudo -n /usr/bin/true 2>/dev/null; then
+    bad "cannot inspect $1"
+  else
+    note "$1 not checked (needs root); run: sudo brewau doctor"
+  fi
+}
+
 doctor_sudoers() {
   local parsed file refs found=0 inspected=0
   if ! parsed="$(LC_ALL=C sudo -n /usr/sbin/visudo -c 2>/dev/null)"; then
-    bad "cannot inspect all sudoers files; run: sudo brewau doctor"
+    doctor_sudoers_unread "all sudoers files"
     return
   fi
   while IFS= read -r file; do
@@ -281,7 +294,7 @@ doctor_sudoers() {
         if ($1 == "ALL") { print NR; next }
         for (i=1; i<=NF; i++) if ($i == user || $i == group) { print NR; break }
       }' "${file}" 2>/dev/null)"; then
-      bad "cannot inspect sudoers file ${file}; run: sudo brewau doctor"
+      doctor_sudoers_unread "sudoers file ${file}"
       found=1
     elif [[ -n "${refs}" ]]; then
       bad "additional sudoers references to ${BREWAU_USER}/${BREWAU_USERS_GROUP} in ${file} (lines: ${refs//$'\n'/, }); review grants beyond brew-policy"
@@ -412,9 +425,78 @@ doctor_self_cask_record() {
   fi
 }
 
+# Prints UTC time $1 as seconds. Refuses anything else, and the future (beyond
+# a clock adjustment), which would never go stale.
+doctor_epoch() {
+  local epoch utc='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+  [[ "$1" =~ ${utc} ]] || return 1
+  epoch="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null)" || return 1
+  ((epoch <= $(date +%s) + 3600)) && echo "${epoch}"
+}
+
+# The times of day upgrades run at; nothing in interval mode.
+doctor_schedule_times() {
+  local time times=""
+  [[ "${UPGRADE_MODE}" != interval ]] || return 0
+  for time in ${UPGRADE_TIMES:-$((10#${UPGRADE_HOUR} * 60 + 10#${UPGRADE_MINUTE}))}; do
+    times+="${times:+, }$(printf '%02d:%02d' $((time / 60)) $((time % 60)))"
+  done
+  echo "${times}"
+}
+
+doctor_last_run() {
+  local file="${BREWAU_STATE_DIR}/last-run" result="${BREWAU_STATE_DIR}/last-result.json"
+  local status finished skipped=0 reason="" field since age times limit=$((48 * 3600))
+  [[ "${AUTO_UPGRADE}" == "1" ]] || return 0
+  if [[ ! -r "${file}" ]]; then
+    note "no scheduled run yet; start one with: brewau run"
+    return
+  fi
+  status="$(sed -n 's/^status=//p' "${file}")"
+  finished="$(sed -n 's/^finished=//p' "${file}")"
+  # A standing block hides a skip in the status, but skipped_since is still there.
+  if [[ "${status}" == skipped ]] || grep -q '^skipped_since=' "${file}"; then skipped=1; fi
+  if [[ ${skipped} == 1 ]]; then
+    # The job writes both files with the same time; another run's reason says nothing.
+    [[ "$(plutil -extract finished raw -o - "${result}" 2>/dev/null)" != "${finished}" ]] ||
+      reason="$(plutil -extract reason raw -o - "${result}" 2>/dev/null)"
+    case "${reason}" in
+      update-interrupted) bad "last scheduled run stopped because brew update was interrupted; it may have left Git lock files. When no Git or brew update is running, run brewau doctor again to list them, then: brewau run" ;;
+      offline) note "last scheduled run was skipped: the Mac was offline" ;;
+      cancelled) note "last scheduled run was skipped: it was stopped" ;;
+      *) note "last scheduled run was skipped (offline or stopped); see: brewau log" ;;
+    esac
+  else
+    case "${status}" in
+      ok) ok "last scheduled run succeeded" ;;
+      blocked) note "last scheduled run finished, but macOS App Management blocked some casks; see: brewau log" ;;
+      *) bad "last scheduled run failed; see: brewau log" ;;
+    esac
+  fi
+
+  # A skipped run refreshes finished, so count from the last run that completed,
+  # or from when the skipping began if none is known. Older versions wrote only finished.
+  field=finished
+  if grep -q '^completed=' "${file}"; then field=completed
+  elif grep -q '^skipped_since=' "${file}"; then field=skipped_since; fi
+  if ! since="$(doctor_epoch "$(sed -n "s/^${field}=//p" "${file}")")"; then
+    bad "${file} is unreadable; run: brewau run"
+    return
+  fi
+  [[ "${UPGRADE_MODE}" != "weekly" ]] || limit=$((8 * 86400))
+  age=$(($(date +%s) - since))
+  [[ ${age} -gt ${limit} ]] || return 0
+  if [[ ${skipped} == 1 ]]; then
+    bad "no scheduled run has completed for $((age / 86400)) days; run: brewau run"
+  else
+    times="$(doctor_schedule_times)"
+    bad "no scheduled run for $((age / 86400)) days${times:+ (the Mac is off at ${times}?)}; run: brewau run"
+  fi
+}
+
 cmd_doctor() {
   FAILED=0
-  local brew_path owner writable
+  local brew_path owner writable user
   brew_path="$(PATH="${USER_PATH}" command -v brew || true)"
   if [[ "${brew_path}" == "${BREWAU_ROOT}/bin/brew" ]]; then
     ok "brew in PATH is the brewau wrapper"
@@ -459,8 +541,16 @@ cmd_doctor() {
     launchctl print system/com.kastruppro.brewau.selfupdate >/dev/null 2>&1 &&
       ok "self-update daemon is loaded" || bad "self-update daemon is not loaded; run: sudo brewau reload"
   fi
-  in_users_group && ok "$(id -un) is in ${BREWAU_USERS_GROUP}" ||
-    bad "$(id -un) is not in ${BREWAU_USERS_GROUP}; run: sudo brewau allow-user $(id -un)"
+  # Under sudo the question is whether the user who ran it may use brew.
+  user="$(id -un)"
+  [[ "$(id -u)" != 0 ]] || user="${SUDO_USER:-root}"
+  if [[ "${user}" == root ]]; then
+    note "access to brew was not checked; run brewau doctor as your normal user"
+  elif in_users_group "${user}"; then
+    ok "${user} is in ${BREWAU_USERS_GROUP}"
+  else
+    bad "${user} is not in ${BREWAU_USERS_GROUP}; run: sudo brewau allow-user ${user}"
+  fi
 
   # The previous owner of the prefix, or anyone who could write to it, could
   # have made git run commands as _brewau.
@@ -487,26 +577,7 @@ cmd_doctor() {
   [[ -n "${forbidden}" ]] &&
     echo "    to allow one: sudo brewau config add ALLOWED_TAPS <user/repo>"
 
-  local last_run="${BREWAU_STATE_DIR}/last-run" finished since age stale_seconds=$((48 * 3600))
-  [[ "${UPGRADE_MODE}" == "weekly" ]] && stale_seconds=$((8 * 86400))
-  if [[ "${AUTO_UPGRADE}" == "1" && -r "${last_run}" ]]; then
-    if grep -q '^status=ok' "${last_run}"; then
-      ok "last scheduled run succeeded"
-    else
-      bad "last scheduled run failed; see: brewau log"
-    fi
-    finished="$(sed -n 's/^finished=//p' "${last_run}")"
-    if since="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "${finished}" +%s 2>/dev/null)"; then
-      age=$(($(date +%s) - since))
-      if [[ ${age} -gt ${stale_seconds} ]]; then
-        bad "no scheduled run for $((age / 86400)) days (the Mac is off at $(printf '%02d:%02d' "$((10#${UPGRADE_HOUR}))" "$((10#${UPGRADE_MINUTE}))")?); run: brewau run"
-      fi
-    else
-      bad "${last_run} is unreadable; run: brewau run"
-    fi
-  elif [[ "${AUTO_UPGRADE}" == "1" ]]; then
-    echo "  - no scheduled run yet; start one with: brewau run"
-  fi
+  doctor_last_run
 
   doctor_app_protection
   doctor_self_cask_record
@@ -647,6 +718,19 @@ config_write() {
   echo "$2=\"$3\""
 }
 
+# UPGRADE_TIMES, which the app saves, wins over UPGRADE_HOUR and UPGRADE_MINUTE.
+# Clears it in copy $1 so a time just set there applies. An invalid copy is left
+# alone; cmd_config refuses it.
+config_clear_times() (
+  BREWAU_CONFIG_STRICT=1
+  (brewau_load_config "$1") 2>/dev/null || return 0
+  brewau_load_config "$1"
+  [[ -n "${UPGRADE_TIMES}" ]] || return 0
+  brewau_config_write "$1" UPGRADE_TIMES ""
+  printf 'cleared UPGRADE_TIMES (%s), which overrides UPGRADE_HOUR and UPGRADE_MINUTE; the time is now %02d:%02d\n' \
+    "${UPGRADE_TIMES}" "$((10#${UPGRADE_HOUR}))" "$((10#${UPGRADE_MINUTE}))"
+)
+
 # config add|remove <KEY> <entries...> or config set <KEY> <value...>, on copy $2.
 config_change() {
   local action="$1" tmp="$2" key words current word kept=""
@@ -656,6 +740,7 @@ config_change() {
   [[ "${key}" =~ ^[A-Z_]+$ ]] || brewau_die "'${key}' is not a setting name"
   if [[ "${action}" == "set" ]]; then
     config_write "${tmp}" "${key}" "$*"
+    case "${key}" in UPGRADE_HOUR | UPGRADE_MINUTE) config_clear_times "${tmp}" ;; esac
     return
   fi
   brewau_in_words "${key}" "${CONFIG_LIST_KEYS}" || brewau_die "${key} is not a list; lists are: ${CONFIG_LIST_KEYS}"
@@ -678,8 +763,26 @@ config_change() {
   config_write "${tmp}" "${key}" "${current}"
 }
 
+# Installs copy $1 as the live configuration if that still equals $2, the file
+# the copy was made from. Holds the lock the app saves its schedule under
+# (brewau-agent configure) from the comparison until the file is in place.
+# Returns 75 if the live file has changed.
+config_install() (
+  # The lock is created root-only: whoever can open it can hold it.
+  umask 077
+  exec 9>>"${BREWAU_CONF%/*}/settings.lock" || exit 1
+  /usr/bin/perl -MFcntl=:flock -e '
+    open(my $lock, ">>&=", 9) or exit 1;
+    $SIG{ALRM} = sub { exit 1 };
+    alarm(10);
+    exit(flock($lock, LOCK_EX) ? 0 : 1);
+  ' || exit 1
+  cmp -s "$2" "${BREWAU_CONF}" || exit 75
+  install -o root -g wheel -m 0644 "$1" "${BREWAU_CONF}"
+)
+
 cmd_config() {
-  local action="${1:-edit}" tmp
+  local action="${1:-edit}" dir tmp base rc=0
   case "${action}" in
     show) cat "${BREWAU_CONF}"; return ;;
     edit | add | remove | set) ;;
@@ -688,10 +791,12 @@ cmd_config() {
   [[ "$(id -u)" -eq 0 ]] || brewau_die "run with sudo: sudo brewau config $*"
   # Change a copy and only install it once it parses; a broken live config
   # makes every brew command fail.
-  tmp="$(mktemp /tmp/brewau-conf.XXXXXX)"
+  dir="$(mktemp -d /tmp/brewau-conf.XXXXXX)" || brewau_die "could not create a working copy"
   # shellcheck disable=SC2064
-  trap "rm -f '${tmp}'" EXIT
-  cp "${BREWAU_CONF}" "${tmp}"
+  trap "rm -rf '${dir}'" EXIT
+  tmp="${dir}/brewau.conf" base="${dir}/original"
+  cp "${BREWAU_CONF}" "${base}" && cp "${base}" "${tmp}" ||
+    brewau_die "could not read ${BREWAU_CONF}; run: sudo brewau repair"
   if [[ "${action}" == "edit" ]]; then
     config_edit "${tmp}" || brewau_die "no changes applied"
   else
@@ -699,8 +804,16 @@ cmd_config() {
     (BREWAU_CONFIG_STRICT=1 brewau_load_config "${tmp}") || brewau_die "no changes applied"
   fi
   # Re-apply even when nothing changed, e.g. to trust a tap already listed.
-  cmp -s "${tmp}" "${BREWAU_CONF}" || install -o root -g wheel -m 0644 "${tmp}" "${BREWAU_CONF}"
-  rm -f "${tmp}"
+  cmp -s "${tmp}" "${base}" || config_install "${tmp}" "${base}" || rc=$?
+  if [[ ${rc} -ne 0 ]]; then
+    trap - EXIT
+    rm -f "${base}"
+    echo "brewau: your version is kept in ${tmp}" >&2
+    [[ ${rc} -ne 75 ]] ||
+      brewau_die "no changes applied: ${BREWAU_CONF} was changed in the meantime (e.g. in the brewau app); run the command again to start from the current file"
+    brewau_die "could not install ${BREWAU_CONF}"
+  fi
+  rm -rf "${dir}"
   trap - EXIT
   exec "${BREWAU_LIBEXEC}/brewau-setup" reload
 }

@@ -180,6 +180,7 @@ sudo() {
       printf '%s: parsed OK\n' "${BREWAU_SUDOERS}" "${OTHER}"
       ;;
     /usr/bin/awk) shift; /usr/bin/awk "$@" ;;
+    /usr/bin/true) [[ -n "${SUDO_TRUE:-}" ]] ;;
     *) return 1 ;;
   esac
 }
@@ -200,8 +201,16 @@ audit
 check '[[ "${OUTPUT}" == *FAILED=0 ]]' "comments and logging defaults do not grant access"
 SUDO_RC=1
 audit
-check '[[ "${OUTPUT}" == *"cannot inspect all sudoers"* && "${OUTPUT}" == *FAILED=1 ]]' "unavailable privileged inspection warns"
-unset SUDO_RC
+check '[[ "${OUTPUT}" == *"not checked"*"sudo brewau doctor"* && "${OUTPUT}" == *FAILED=0 && "${OUTPUT}" != *✓* ]]' \
+  "a user without root gets a note, not a failure or a pass"
+id() { echo 0; }
+audit
+check '[[ "${OUTPUT}" == *"cannot inspect all sudoers"* && "${OUTPUT}" == *FAILED=1 ]]' "root failing to inspect sudoers warns"
+unset -f id
+SUDO_TRUE=1
+audit
+check '[[ "${OUTPUT}" == *"cannot inspect all sudoers"* && "${OUTPUT}" == *FAILED=1 ]]' "a user who does have root gets the failure"
+unset SUDO_RC SUDO_TRUE
 SUDO_EMPTY=1
 audit
 check '[[ "${OUTPUT}" == *"could not enumerate"* && "${OUTPUT}" == *FAILED=1 ]]' "empty enumeration cannot pass the audit"
@@ -209,6 +218,142 @@ unset SUDO_EMPTY
 echo 'ALL ALL=(ALL) NOPASSWD: ALL' >"${OTHER}"
 audit
 check '[[ "${OUTPUT}" == *FAILED=1 ]]' "universal grant warns"
+
+# --- The whole command on a healthy fixture, as a user and through sudo ------
+D="${WORK}/doctor"
+mkdir -p "${D}/root/bin" "${D}/root/share" "${D}/prefix" "${D}/home" "${D}/state/apps" "${D}/log"
+printf '#!/bin/bash\n' >"${D}/root/bin/brew"
+chmod 0755 "${D}/root/bin/brew"
+echo 0.10.2 >"${D}/root/share/VERSION.complete"
+echo 'ALLOWED_TAPS="kastruppro/tap"' >"${D}/brewau.conf"
+echo 'root ALL=(ALL) ALL' >"${OTHER}"
+last_run() { printf 'finished=%s\nstatus=%s\nupgraded=\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >"${D}/state/last-run"; }
+# doctor <uid> <sudo user>: OUTPUT and the exit status RC of cmd_doctor.
+doctor() {
+  RC=0
+  OUTPUT="$(
+    MOCK_UID="$1" SUDO_USER="$2"
+    BREWAU_ROOT="${D}/root" HOMEBREW_PREFIX_PATH="${D}/prefix" BREWAU_HOME="${D}/home"
+    BREWAU_CONF="${D}/brewau.conf" BREWAU_STATE_DIR="${D}/state" BREWAU_APP_STATE_DIR="${D}/state/apps"
+    BREWAU_LOG_DIR="${D}/log" BREWAU_BREW_ENV="${D}/brew.env" USER_PATH="${D}/root/bin" VERSION=0.10.2
+    # The fixture is owned by whoever runs the tests.
+    BREWAU_USER="$(/usr/bin/id -un)"
+    RECORD="$(record /usr/bin/false 1 '*')"
+    SUDO_RC=1
+    if [[ "${MOCK_UID}" == 0 ]]; then SUDO_RC="${ROOT_SUDO_RC:-0}"; fi
+    id() {
+      case "$1" in
+        (-u) echo "${MOCK_UID}" ;;
+        (-un) if [[ "${MOCK_UID}" == 0 ]]; then echo root; else echo tester; fi ;;
+        (-Gn) if [[ "${2:-}" == tester ]]; then echo "staff ${BREWAU_USERS_GROUP}"; else echo wheel; fi ;;
+      esac
+    }
+    launchctl() { return 0; }
+    (brewau_load_config; brewau_brew_env_block) >"${BREWAU_BREW_ENV}"
+    cmd_doctor 2>&1
+  )" || RC=$?
+}
+last_run ok
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" != *✗* ]]' "a healthy Mac passes for a user: ${OUTPUT}"
+check '[[ "${OUTPUT}" == *"not checked"*"sudo brewau doctor"* && "${OUTPUT}" == *"tester is in ${BREWAU_USERS_GROUP}"* ]]' \
+  "the user sees what needs root"
+doctor 0 tester
+check '[[ ${RC} == 0 && "${OUTPUT}" != *✗* ]]' "a healthy Mac passes with sudo: ${OUTPUT}"
+check '[[ "${OUTPUT}" == *"tester is in ${BREWAU_USERS_GROUP}"* && "${OUTPUT}" == *"no additional sudoers references"* ]]' \
+  "sudo checks the user who ran it, and the sudoers files"
+doctor 0 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"access to brew was not checked"* ]]' "a root shell has no user to check"
+doctor 0 outsider
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"sudo brewau allow-user outsider"* ]]' "a sudo user outside the group still fails"
+doctor 501 outsider
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"tester is in"* ]]' "SUDO_USER means nothing without root"
+ROOT_SUDO_RC=1
+doctor 0 tester
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"cannot inspect all sudoers"* ]]' "invalid sudoers files still fail for root"
+unset ROOT_SUDO_RC
+last_run skipped
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"last scheduled run was skipped"* && "${OUTPUT}" != *"run succeeded"* ]]' "a skipped run is named, not failed"
+last_run blocked
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"last scheduled run finished"*"blocked"* && "${OUTPUT}" != *"run succeeded"* ]]' "a blocked run is named, not failed"
+for status in update-failed okay ''; do
+  last_run "${status}"
+  doctor 501 ""
+  check '[[ ${RC} == 1 && "${OUTPUT}" == *"last scheduled run failed"* ]]' "status '${status}' still fails"
+done
+
+# --- Skipped runs: staleness counts from the last run that completed ---------
+DAY=86400
+ago() { date -u -r "$(($(date +%s) - $1))" +%Y-%m-%dT%H:%M:%SZ; }
+last_run_lines() { printf '%s\n' "$@" >"${D}/state/last-run"; }
+NOW="$(ago 0)"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=$(ago $((5 * DAY)))" "skipped_since=$(ago $((4 * DAY)))"
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"no scheduled run has completed for 5 days; run: brewau run"* ]]' \
+  "a Mac that only skips fails after 48 hours: ${OUTPUT}"
+echo 'UPGRADE_MODE="weekly"' >>"${D}/brewau.conf"
+doctor 501 ""
+check '[[ ${RC} == 0 ]]' "five days are fine on a weekly schedule"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=$(ago $((9 * DAY)))" "skipped_since=${NOW}"
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"completed for 9 days"* ]]' "nine days are not"
+echo 'ALLOWED_TAPS="kastruppro/tap"' >"${D}/brewau.conf"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=$(ago "${DAY}")" "skipped_since=${NOW}"
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"last scheduled run was skipped"* ]]' "one skipped night is a note"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "skipped_since=${NOW}"
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"last scheduled run was skipped"* ]]' "a skipped first run is a note"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "skipped_since=$(ago $((3 * DAY)))"
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"completed for 3 days"* ]]' "and a failure once the skipping lasts"
+last_run_lines "finished=${NOW}" status=blocked upgraded= "completed=$(ago $((5 * DAY)))" "skipped_since=${NOW}"
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"last scheduled run was skipped"*"completed for 5 days"* && "${OUTPUT}" != *"run finished"* ]]' \
+  "a skipped run with a standing block is still a skipped run"
+last_run_lines "finished=${NOW}" status=ok upgraded= "completed=${NOW}"
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"last scheduled run succeeded"* ]]' "a completed run passes"
+for value in '' yesterday "${NOW} junk" 2999-01-01T00:00:00Z; do
+  last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=${value}" "skipped_since=${NOW}"
+  doctor 501 ""
+  check '[[ ${RC} == 1 && "${OUTPUT}" == *"last-run is unreadable"* ]]' "completed '${value}' is not trusted"
+done
+
+# --- Why it was skipped: only a result of the same run may say ---------------
+result() { printf '{"finished":"%s","job":"upgrade","status":"skipped","reason":"%s"}' "$1" "$2" >"${D}/state/last-result.json"; }
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=${NOW}" "skipped_since=${NOW}"
+result "${NOW}" update-interrupted
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"brew update was interrupted"*"Git lock"* && "${OUTPUT}" != *"offline or stopped"* ]]' \
+  "an interrupted update fails, also while Git runs: ${OUTPUT}"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=$(ago $((5 * DAY)))" "skipped_since=$(ago $((4 * DAY)))"
+doctor 501 ""
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"brew update was interrupted"*"completed for 5 days"* && "${OUTPUT}" != *offline* ]]' \
+  "days of interrupted updates are not blamed on being offline"
+last_run_lines "finished=${NOW}" status=skipped upgraded= "completed=${NOW}" "skipped_since=${NOW}"
+result "${NOW}" offline
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"was skipped: the Mac was offline"* ]]' "offline is named"
+result "${NOW}" cancelled
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"was skipped: it was stopped"* ]]' "stopped is named"
+result 2026-01-01T04:00:00Z update-interrupted
+doctor 501 ""
+check '[[ ${RC} == 0 && "${OUTPUT}" == *"was skipped (offline or stopped)"* ]]' "another run's reason is not used"
+rm "${D}/state/last-result.json"
+
+# --- The hint names the times that apply -------------------------------------
+last_run_lines "finished=$(ago $((3 * DAY)))" status=ok upgraded= "completed=$(ago $((3 * DAY)))"
+stale() { printf 'ALLOWED_TAPS="kastruppro/tap"\n%s\n' "$1" >"${D}/brewau.conf"; doctor 501 ""; }
+stale 'UPGRADE_HOUR="5"'
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"no scheduled run for 3 days (the Mac is off at 05:00?)"* ]]' "UPGRADE_HOUR without UPGRADE_TIMES"
+stale 'UPGRADE_TIMES="180 905"'
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"(the Mac is off at 03:00, 15:05?)"* && "${OUTPUT}" != *04:00* ]]' "UPGRADE_TIMES when it is set"
+stale 'UPGRADE_MODE="interval"'
+check '[[ ${RC} == 1 && "${OUTPUT}" == *"no scheduled run for 3 days; run: brewau run"* ]]' "no time in interval mode"
 
 # Exercise the actual generated sudoers through the installed parser without installing it.
 sed "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" "${PAYLOAD}/libexec/brewau-setup" >"${WORK}/setup"

@@ -898,6 +898,81 @@ exit "${FAIL}"
 )
 check '[[ $? == 0 ]]' "real shell unpin pipeline regression checks"
 
+# --- last-run: a skipped run does not hide that nothing has completed --------
+field() { sed -n "s/^$1=//p" "${2:-${LAST_RUN}}"; }
+previous() { printf '%s\n' "$@" >"${LAST_RUN}"; }
+JAN1=2026-01-01T04:00:00Z JAN2=2026-01-02T04:00:00Z JAN3=2026-01-03T04:00:00Z
+
+scenario "a completed run records its time"
+previous "finished=${JAN2}" status=skipped upgraded= "completed=${JAN1}" "skipped_since=${JAN2}"
+run
+check '[[ "$(field completed)" == "$(field finished)" && "$(field completed)" > "${JAN3}" ]]' "completed is this run"
+check '! grep -q "^skipped_since=" "${LAST_RUN}"' "the skipping is over"
+MOCK_OUTDATED_RC=1
+run
+check '[[ "${STATUS}" == outdated-failed && "$(field completed)" == "$(field finished)" ]]' "a failed run was not skipped"
+
+scenario "skipped runs carry the last completed time over"
+MOCK_OFFLINE=1
+previous "finished=${JAN1}" status=ok upgraded= "completed=${JAN1}"
+run
+check '[[ "${STATUS}" == skipped && "$(field completed)" == "${JAN1}" ]]' "completed is not refreshed"
+check '[[ "$(field finished)" > "${JAN3}" && "$(field skipped_since)" == "$(field finished)" ]]' "skipping began with this run"
+previous "finished=${JAN3}" status=skipped upgraded= "completed=${JAN1}" "skipped_since=${JAN2}"
+run
+check '[[ "$(field completed) $(field skipped_since)" == "${JAN1} ${JAN2}" ]]' "both are carried through a second skip"
+MOCK_OFFLINE=0 MOCK_UPDATE_RC=125
+mkdir -p "${WORK}/interrupted/Library/Taps/owner/homebrew-test/.git"
+touch "${WORK}/interrupted/Library/Taps/owner/homebrew-test/.git/index.lock"
+HOMEBREW_PREFIX_PATH="${WORK}/interrupted" run
+check '[[ "${STATUS}" == skipped && "$(field completed) $(field skipped_since)" == "${JAN1} ${JAN2}" ]]' "an interrupted update is a skip too"
+
+scenario "a standing block does not turn a skipped run into a completed one"
+MOCK_OFFLINE=1
+printf '%s' '{"blocked":[{"name":"docker","kind":"cask","version":"2","reason":"app-management","installed":"1"}]}' >"${BREWAU_STATE_DIR}/blocked-casks.json"
+previous "finished=${JAN1}" status=ok upgraded= "completed=${JAN1}"
+run
+check '[[ "${STATUS}" == blocked && "$(field completed)" == "${JAN1}" && -n "$(field skipped_since)" ]]' "blocked and skipped (got ${STATUS})"
+
+scenario "last-run from a version without completed"
+MOCK_OFFLINE=1
+previous "finished=${JAN1}" status=ok upgraded=
+run
+check '[[ "$(field completed)" == "${JAN1}" ]]' "a run that was not skipped had completed"
+previous "finished=${JAN1}" status=skipped upgraded=
+run
+check '[[ -z "$(field completed)" && "$(field skipped_since)" == "${JAN1}" ]]' "after a skip only the skipping is known"
+rm "${LAST_RUN}"
+run
+check '[[ -z "$(field completed)" && -n "$(field finished)" && "$(field skipped_since)" == "$(field finished)" ]]' "a first run that is skipped starts the clock"
+check '[[ ! -e "${LAST_RUN}.tmp" ]]' "no partial file is left"
+
+scenario "unusable times are not carried over"
+MOCK_OFFLINE=1
+for value in '' yesterday "${JAN1} junk" 2999-01-01T00:00:00Z "${JAN1}"$'\n'"completed=${JAN2}"; do
+  previous "finished=${JAN3}" status=skipped upgraded= "completed=${value}" "skipped_since=${JAN2}"
+  run
+  check '[[ -z "$(field completed)" && "$(field skipped_since)" == "${JAN2}" ]]' "completed '${value}' is dropped"
+done
+previous "finished=${JAN3}" status=skipped upgraded= "completed=${JAN1}" "skipped_since=2999-01-01T00:00:00Z"
+run
+check '[[ "$(field completed)" == "${JAN1}" && "$(field skipped_since)" == "${JAN3}" ]]' "a future start of skipping falls back to the last skip"
+
+scenario "a failed write keeps the previous last-run"
+MOCK_OFFLINE=1
+previous "finished=${JAN1}" status=ok upgraded= "completed=${JAN1}"
+mkdir "${LAST_RUN}.tmp"
+run
+check '[[ "$(field finished)" == "${JAN1}" && "${STATUS}" == ok ]]' "last-run is replaced as a whole or not at all"
+
+scenario "scans keep their own completed time"
+MOCK_OFFLINE=1
+previous "finished=${JAN1}" status=ok upgraded= "completed=${JAN1}"
+printf 'finished=%s\nstatus=ok\nupgraded=\ncompleted=%s\n' "${JAN2}" "${JAN2}" >"${BREWAU_STATE_DIR}/last-scan"
+run_scan >/dev/null 2>&1
+check '[[ "$(field completed "${BREWAU_STATE_DIR}/last-scan")" == "${JAN2}" && -n "$(field skipped_since "${BREWAU_STATE_DIR}/last-scan")" ]]' "last-scan carries its own"
+check '[[ "$(field completed)" == "${JAN1}" && -z "$(field skipped_since)" ]]' "last-run is untouched"
+
 # Read both jobs through the CLI consumer, including an old result without errors.
 sed -e "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" -e '/^case "${1:-}" in/,$d' \
   "${PAYLOAD}/bin/brewau" >"${WORK}/brewau-cli"

@@ -228,7 +228,8 @@ users' and running services are named: move their data before the next `brew ser
 | `UPGRADE_GREEDY` | `1` | include self-updating casks |
 | `ALLOWED_SERVICES` | empty | formulae whose `brew services` run as root system daemons (e.g. `tailscale`) |
 | `UPGRADE_EXCLUDE` | empty | never auto-upgrade these, with or without their tap (formulae are pinned, so they are not upgraded as dependencies either) |
-| `UPGRADE_HOUR`, `UPGRADE_MINUTE` | `4`, `0` | when to run; a run missed while asleep happens on wake, a run missed while powered off is skipped (`brewau doctor` warns after 48 hours) |
+| `UPGRADE_HOUR`, `UPGRADE_MINUTE` | `4`, `0` | when to run while `UPGRADE_TIMES` is empty; setting either with `sudo brewau config set` clears `UPGRADE_TIMES`. A run missed while asleep happens on wake, a run missed while powered off is skipped (`brewau doctor` warns after 48 hours) |
+| `UPGRADE_TIMES` | empty | one or more times to run, in minutes since midnight (`180 900` is 03:00 and 15:00); overrides `UPGRADE_HOUR` and `UPGRADE_MINUTE`. The app saves its schedule here |
 
 Lists are separated by spaces, not commas (`ALLOWED_TAPS="acme/tools openai/tools"`); a comma
 is refused with a hint. `config add` and `config remove` take entries as separate arguments or
