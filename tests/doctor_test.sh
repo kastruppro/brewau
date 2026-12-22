@@ -135,6 +135,50 @@ chmod -N "${BREWAU_APPDIR}/Paseo.app"
 protection
 check '[[ "${OUTPUT}" != *"Legacy brewau pin"* ]]' "doctor stops reporting the pin after removal"
 
+# An app that a killed run left in staging.
+BREWAU_STAGING_DIR="${WORK}/staging"
+mkdir -p "${BREWAU_STAGING_DIR}"
+ps() { printf '%s\n' "${PROCESSES:-}"; }
+staged_doctor() { FAILED=0; OUTPUT="$(doctor_staged_apps; echo "FAILED=${FAILED}")"; }
+staged_doctor
+check '[[ "${OUTPUT}" == FAILED=0 ]]' "nothing in staging is healthy"
+STAGED_APP="${BREWAU_STAGING_DIR}/app-copy.AAAAAA"
+mkdir -p "${STAGED_APP}/old/Lost.app"
+printf '%s' "${BREWAU_APPDIR}/Lost.app" >"${STAGED_APP}/app"
+staged_doctor
+check '[[ "${OUTPUT}" == *"${BREWAU_APPDIR}/Lost.app"*"sudo brewau repair"* && "${OUTPUT}" == *FAILED=1 ]]' "a staged app is named with the repair command"
+FAILED=0; OUTPUT="$(doctor_app_protection; echo "FAILED=${FAILED}")"
+check '[[ "${OUTPUT}" == *"Lost.app"*"sudo brewau repair"* && "${OUTPUT}" == *FAILED=1 ]]' "brewau doctor includes that check"
+chmod 000 "${STAGED_APP}"
+printf '{"casks":[{"token":"lost","artifacts":[{"app":["Lost.app"],"target":"%s"}]},{"token":"paseo","artifacts":[{"app":["Paseo.app"],"target":"%s"}]}]}' \
+  "${BREWAU_APPDIR}/Lost.app" "${BREWAU_APPDIR}/Paseo.app" >"${BREWAU_STATE_DIR}/catalog.json"
+staged_doctor
+check '[[ "${OUTPUT}" == *"${BREWAU_APPDIR}/Lost.app"*"sudo brewau repair"* && "${OUTPUT}" != *Paseo.app* && "${OUTPUT}" == *FAILED=1 ]]' \
+  "a user who cannot read staging gets the missing cask app named"
+chmod 700 "${STAGED_APP}"
+/usr/bin/perl -MFcntl=:flock -e 'open my $l, ">", $ARGV[0] or die; flock($l, LOCK_EX) or die; open my $r, ">", $ARGV[1]; close $r; sleep 30' \
+  "${BREWAU_STATE_DIR}/operation.lock" "${WORK}/lock-held" & lock_pid=$!
+for ((i=0; i<100; i++)); do [[ -e "${WORK}/lock-held" ]] && break; sleep 0.05; done
+staged_doctor
+check '[[ "${OUTPUT}" == FAILED=0 ]]' "a run that holds the operation lock may be staging"
+kill "${lock_pid}"; wait "${lock_pid}" 2>/dev/null
+# Users cannot open the lock file, and setup has a lock of its own: look for the holder.
+real_stop_lock_free="$(declare -f stop_lock_free)"
+stop_lock_free() { return 1; }
+for holder in "_brewau /usr/bin/perl -e x -- /opt/brewau/var/state/operation.lock /bin/bash" \
+  "root /usr/bin/perl -e x -- /opt/.brewau-setup.lock 0 /bin/bash" "_brewau /opt/brewau/libexec/brewau-agent scheduled"; do
+  PROCESSES="root /sbin/launchd"$'\n'"${holder}"
+  staged_doctor
+  check '[[ "${OUTPUT}" == FAILED=0 ]]' "a running lock holder is recognised: ${holder:0:40}"
+  PROCESSES="mallory ${holder#* }"
+  staged_doctor
+  check '[[ "${OUTPUT}" == *FAILED=1 ]]' "but not another user's imitation"
+done
+PROCESSES=""
+eval "${real_stop_lock_free}"
+unset -f ps
+rm -rf "${STAGED_APP}" "${BREWAU_STATE_DIR}/catalog.json"
+
 USER_PATH="${PATH}"
 HOMEBREW_PREFIX_PATH="${WORK}/homebrew"
 mkdir -p "${HOMEBREW_PREFIX_PATH}/lib/node_modules/npm" "${HOMEBREW_PREFIX_PATH}/lib/node_modules/@microsoft/learn-cli" "${HOMEBREW_PREFIX_PATH}/lib/node_modules/plain"

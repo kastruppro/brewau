@@ -308,9 +308,38 @@ doctor_sudoers() {
   [[ ${found} == 1 ]] || ok "no additional sudoers references to the service account or users group"
 }
 
+# A killed run can leave an app in staging, away from its place. A running one
+# does too, for a moment, but holds a lock. Users cannot open the lock files, so
+# also look for the program that holds one.
+doctor_staged_apps() {
+  local dir dirs=() app token target rc=0
+  for dir in "${BREWAU_STAGING_DIR}"/app-copy.??????; do
+    if [[ -d "${dir}" && ! -L "${dir}" ]]; then dirs+=("${dir}"); fi
+  done
+  [[ ${#dirs[@]} -gt 0 ]] || return 0
+  stop_lock_free || rc=$?
+  [[ ${rc} -ne 75 ]] || return 0
+  if ps -axww -o user=,command= | awk -v user="${BREWAU_USER}" '($1 == "root" || $1 == user) &&
+    /operation[.]lock|[.]brewau-setup[.]lock|brewau-agen[t] / { found = 1 } END { exit !found }'; then return 0; fi
+  for dir in "${dirs[@]}"; do
+    # Finished meanwhile.
+    [[ -d "${dir}" ]] || continue
+    app=""
+    if [[ -r "${dir}/app" ]]; then IFS= read -r -d '' app <"${dir}/app" || true; fi
+    if [[ -z "${app}" ]]; then
+      # Only root can look inside; name the cask apps that are missing.
+      while IFS=$'\t' read -r token target; do
+        [[ -e "${target}" ]] || app="${app:+${app}, }${target}"
+      done < <(brewau_cask_app_targets "${BREWAU_STATE_DIR}/catalog.json")
+    fi
+    bad "an interrupted run left an app in ${dir}${app:+ (${app})}; put it back with: sudo brewau repair"
+  done
+}
+
 doctor_app_protection() {
   local file array count i reason name app seen=$'\n' protection_failed=0 named_failure=0
   pending_protection_guidance
+  doctor_staged_apps
   while IFS= read -r app; do
     if brewau_app_has_pin "${app}"; then
       if [[ "$(brewau_acl "${app}")" == "${BREWAU_APP_ACL_SHOWN}" ]]; then

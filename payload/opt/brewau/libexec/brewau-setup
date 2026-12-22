@@ -280,8 +280,96 @@ original_owner() {
   printf '%s\t%s\n' "${name}" "${uid}"
 }
 
+# Gives every hard-linked file in the prefix that matches the find tests in the
+# rest of the arguments an inode of its own, so changing it never changes the
+# same file elsewhere. Directories must be locked. $1 is the UID of the original
+# owner, who may own such files. A copy becomes _brewau's, and the original
+# owner's after uninstall, so another account's file is refused if that would
+# reveal it or turn a set-ID program into one of theirs: anyone who could write
+# in the prefix could have linked it there.
+prefix_unlink_shared() (
+  local uid="$1" scan foreign
+  shift
+  foreign="$(find -P "${HOMEBREW_PREFIX_PATH}" -type f -links +1 ! -user "${BREWAU_USER}" ${uid:+! -user "${uid}"} \
+    \( ! -perm -o+r -o -perm -u+s -o -perm -g+s -o -acl \) -print -quit)" || return 1
+  if [[ -n "${foreign}" ]]; then
+    echo "brewau: refusing to copy another account's multiply linked file: ${foreign}" >&2
+    return 1
+  fi
+  scan="$(mktemp "${BREWAU_STAGING_DIR}/prefix-links.XXXXXX")" || return 1
+  trap 'rm -f "${scan}"' EXIT
+  find -P "${HOMEBREW_PREFIX_PATH}" ! -type d -links +1 "$@" -print0 >"${scan}" || return 1
+  # A program can still open one between this check and the copy. That short
+  # race is accepted; closing it would mean stopping every service first.
+  prefix_check_unused <"${scan}" || return 1
+  brewau_unlink_copies <"${scan}"
+)
+
+# Fails if a program has one of the files named on stdin (NUL-separated) open for
+# writing, under any of its names: it would go on writing to the old inode, and
+# what it writes would be missing from the copy. Reading or running one is fine.
+# Only root sees every user's programs. lsof exits with 1 as soon as one name is
+# not open, so each call also gets a file this check itself has open for
+# writing: if lsof does not report that one, it did not work.
+prefix_check_unused() {
+  # shellcheck disable=SC2016
+  /usr/bin/env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    use Fcntl qw(:mode);
+    use File::Temp qw(tempfile);
+    my ($control, $control_name) = tempfile("prefix-links.XXXXXX", DIR => $ARGV[0], UNLINK => 1);
+    my $control_id = join(":", (stat($control))[0, 1]);
+    my (%name, @batch, $used);
+    my $check = sub {
+      my $seen = 0;
+      my ($pid, $command, $access, $device) = ("", "", "", "");
+      # The list form of open runs no shell; -F0 separates fields with NUL.
+      my $started = open(my $lsof, "-|", "/usr/sbin/lsof", "-nPw", "-F", "pcfaDi0", "--", $control_name, @batch);
+      if ($started) {
+        local $/ = "\0";
+        while (my $field = <$lsof>) {
+          chomp $field;
+          $field =~ s/\A\n//;
+          my ($type, $value) = $field =~ /\A(.)(.*)\z/s or next;
+          if ($type eq "p") { $pid = $value }
+          elsif ($type eq "c") { $command = $value }
+          elsif ($type eq "f") { ($access, $device) = ("", "") }
+          elsif ($type eq "a") { $access = $value }
+          elsif ($type eq "D") { $device = $value =~ /\A0x[0-9a-f]+\z/i ? hex($value) : "" }
+          elsif ($type eq "i" && $access =~ /[wu]/) {
+            my $id = "$device:$value";
+            if ($id eq $control_id) { $seen = 1 }
+            elsif (exists $name{$id}) {
+              print STDERR "brewau: $name{$id} is open for writing by $command (pid $pid). Stop that program, then run this command again.\n";
+              $used = 1;
+            }
+          }
+        }
+        close($lsof);
+      }
+      $seen && !($? & 127) && ($? >> 8) <= 1 or die "brewau: could not check for open files in the Homebrew prefix with lsof\n";
+      @batch = ();
+    };
+    local $/ = "\0";
+    while (my $file = <STDIN>) {
+      chomp $file;
+      # lsof follows a symlink; replacing one loses nothing.
+      my @st = lstat($file) or next;
+      next unless S_ISREG($st[2]) && $st[3] > 1;
+      my $id = "$st[0]:$st[1]";
+      next if exists $name{$id};
+      $name{$id} = $file;
+      push @batch, $file;
+      $check->() if @batch == 500;
+    }
+    $check->() if @batch;
+    exit($used ? 1 : 0);
+  ' -- "${BREWAU_STAGING_DIR}"
+}
+
 take_over_prefix() {
-  local owner uid guid shared
+  local owner uid guid identity
   prefix_check_parent || brewau_die "unsafe Homebrew prefix or parent directory: ${HOMEBREW_PREFIX_PATH}"
   owner="$(stat -f%Su "${HOMEBREW_PREFIX_PATH}")"
   if [[ "${owner}" != "${BREWAU_USER}" && ! -f "${ORIGINAL_OWNER_FILE}" ]]; then
@@ -295,10 +383,13 @@ take_over_prefix() {
   chown root:wheel "${ORIGINAL_MODES_FILE}"
   chmod 0644 "${ORIGINAL_MODES_FILE}"
   prefix_lock_directories || brewau_die "could not secure directories in ${HOMEBREW_PREFIX_PATH}"
-  shared="$(find -P "${HOMEBREW_PREFIX_PATH}" ! -type d -links +1 \
-    \( ! -user "${BREWAU_USER}" -o ! -group admin -o ! -type l \( -perm -g+w -o -perm -o+w -o -acl \) \) -print -quit)" ||
-    brewau_die "could not check hard links in ${HOMEBREW_PREFIX_PATH}"
-  [[ -z "${shared}" ]] || brewau_die "refusing to change a multiply linked entry: ${shared}"
+  # Without a verified original owner only _brewau's own files are copied freely.
+  identity="$(original_owner)" || identity=""
+  IFS=$'\t' read -r owner uid <<<"${identity}"
+  [[ -n "${uid}" || -z "${owner}" ]] || uid="$(id -u -- "${owner}" 2>/dev/null)" || uid=""
+  prefix_permission_change prefix_unlink_shared "${uid}" \
+    \( ! -user "${BREWAU_USER}" -o ! -group admin -o ! -type l \( -perm -g+w -o -perm -o+w -o -acl \) \) ||
+    brewau_die "could not separate hard links in ${HOMEBREW_PREFIX_PATH}"
   prefix_chown "${BREWAU_USER}" "${HOMEBREW_PREFIX_PATH}" ! -type d -links 1 ||
     brewau_die "could not take ownership of ${HOMEBREW_PREFIX_PATH}"
   find -P "${HOMEBREW_PREFIX_PATH}" ! -type d ! -type l ! -path $'*\n*' \( -perm -g+w -o -perm -o+w \) \
@@ -337,6 +428,143 @@ check_repos() {
     log "  sudo -u ${BREWAU_USER} /opt/homebrew/bin/brew update-reset   (discards local changes)"
   fi
   return 0
+}
+
+# App $1 is in place, but the run that locked it never got to check it. If it is
+# not locked, the normal check handles it. With "marked" in staging directory
+# $2, the untrusted mark is restore_apps' own and goes once the app is checked.
+settle_restored_app() {
+  if brewau_app_needs_protection "$1" || [[ "${BREWAU_APPS_BASELINE}" == 1 ]] || brewau_app_trusted "$1"; then
+    [[ ! -e "$2/marked" ]] || rm -f "$(brewau_app_state "$1").untrusted"
+  fi
+}
+
+# Finishes what brewau_lock_app was doing when it was killed (a crash, a restart,
+# the package's time limit): the app is then only in the staging directory (see
+# brewau_finish_lock_app for what is in it). Call it with the setup lock and the
+# operation lock held, which every staging run holds one of. Fails if an app has
+# to stay there. It can be killed anywhere too: the next run goes on from there.
+restore_apps() {
+  local tmp entry name app dir mark count recorded pattern result=0
+  for tmp in "${BREWAU_STAGING_DIR}"/unlink-copy.?????? "${BREWAU_STAGING_DIR}"/prefix-links.??????; do
+    [[ ! -e "${tmp}" ]] || rm -rf "${tmp}"
+  done
+  for tmp in "${BREWAU_STAGING_DIR}"/app-copy.??????; do
+    [[ -e "${tmp}" || -L "${tmp}" ]] || continue
+    if [[ -z "$(find -P "${tmp}" -maxdepth 0 -type d -user "$(id -u)" ! -perm -g+w ! -perm -o+w -print)" ]]; then
+      log "WARNING: ${tmp} is not a private directory of brewau's; leaving it alone"
+      result=1
+      continue
+    fi
+    # The locks are released if only their holder was killed. Only root's
+    # processes: anyone can put this path in a command line.
+    pattern="$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"${tmp}/")"
+    if pgrep -u "$(id -u)" -f -- "${pattern}" >/dev/null 2>&1; then
+      log "WARNING: another process still uses ${tmp}; leaving it alone"
+      result=1
+      continue
+    fi
+    app="" recorded=0
+    if [[ -f "${tmp}/app" ]]; then
+      recorded=1
+      IFS= read -r -d '' app <"${tmp}/app" || true
+      [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}/" != */../* ]] || app=""
+    fi
+
+    # Nothing in old/: the app is in place, or it was never moved.
+    if [[ ! -e "${tmp}/old" && ! -L "${tmp}/old" ]] || rmdir "${tmp}/old" 2>/dev/null; then
+      if [[ -n "${app}" ]]; then
+        mark="$(brewau_app_state "${app}").untrusted"
+        if [[ ! -d "${app}" || -L "${app}" ]]; then
+          [[ ! -e "${tmp}/marked" ]] || rm -f "${mark}"
+        elif [[ -e "${tmp}/done" ]] || brewau_app_needs_protection "${app}"; then
+          settle_restored_app "${app}" "${tmp}"
+        elif [[ ! -e "${mark}" ]]; then
+          # Locked, but moved back without a fresh copy (see brewau_protect_apps).
+          brewau_write_state "${mark}" "${app}" || { result=1; continue; }
+        fi
+      fi
+      brewau_drop_staging "${tmp}" || result=1
+      continue
+    fi
+
+    count=0 name=""
+    while IFS= read -r -d '' entry; do
+      count=$((count + 1))
+      name="${entry##*/}"
+    done < <(find -P "${tmp}/old/" -mindepth 1 -maxdepth 1 -print0)
+    if [[ ${recorded} -eq 0 && "${name}" == ?*.app ]]; then
+      # From a version that did not record the path. Casks put apps there, and
+      # an app in a wrong folder is easier to find than one in staging.
+      app="${BREWAU_APPDIR}/${name}"
+      log "an older version did not record where ${name} was; using ${BREWAU_APPDIR}"
+    fi
+    if [[ ${count} -ne 1 || -L "${tmp}/old" || -L "${tmp}/old/${name}" || ! -d "${tmp}/old/${name}" ||
+      -z "${app}" || "${app##*/}" != "${name}" ]]; then
+      log "WARNING: ${tmp}/old does not hold the one app it should; leaving it alone"
+      result=1
+      continue
+    fi
+    # The fresh copy left new/ for the app's place, and is there.
+    if [[ -f "${tmp}/copied" && ! -e "${tmp}/new/${name}" && ! -L "${tmp}/new/${name}" && -d "${app}" && ! -L "${app}" ]]; then
+      settle_restored_app "${app}" "${tmp}"
+      mv "${tmp}/old" "${tmp}/done" && brewau_drop_staging "${tmp}" || result=1
+      continue
+    fi
+    if [[ -e "${app}" || -L "${app}" ]]; then
+      log "WARNING: ${app} exists, but an interrupted run also left one in ${tmp}/old/${name}"
+      log "  Keep the one you need, delete the other, then run: sudo brewau repair"
+      result=1
+      continue
+    fi
+    dir="${app%/*}"
+    if [[ "$(cd -P "${dir}" 2>/dev/null && pwd -P)" != "${dir}" ]]; then
+      log "WARNING: ${app} is in ${tmp}/old, but ${dir} is missing or a symlink. Create that folder, then run: sudo brewau repair"
+      result=1
+      continue
+    fi
+
+    # It comes back locked, so nothing would check it again: untrusted until it is checked here.
+    mark="$(brewau_app_state "${app}").untrusted"
+    if [[ ! -e "${mark}" ]]; then
+      touch "${tmp}/marked" && brewau_write_state "${mark}" "${app}" || { result=1; continue; }
+    fi
+    # "copied" goes first: without new/ it would say that the copy is in place.
+    rm -f "${tmp}/copied" || { result=1; continue; }
+    rm -rf "${tmp}/new"
+    if mkdir "${tmp}/new" && brewau_finish_lock_app "${tmp}" "${app}"; then
+      settle_restored_app "${app}" "${tmp}"
+      log "put ${app} back after an interrupted run"
+    elif rmdir "${tmp}/old" 2>/dev/null; then
+      # Not locked: the normal check handles it. Locked without a fresh copy: stays untrusted.
+      if [[ -e "${tmp}/marked" ]] && brewau_app_needs_protection "${app}"; then rm -f "${mark}"; fi
+      log "WARNING: put ${app} back after an interrupted run, but could not lock it"
+    else
+      if [[ -e "${tmp}/marked" ]]; then rm -f "${mark}" && rm -f "${tmp}/marked"; fi
+      result=1
+      continue
+    fi
+    brewau_drop_staging "${tmp}" || result=1
+    if brewau_app_untrusted "${app}"; then
+      log "WARNING: ${app} is marked untrusted; check it, then run: sudo brewau trust-app '${app}'"
+    fi
+  done
+  return "${result}"
+}
+
+restore_staged_apps() {
+  local pending lock="${BREWAU_STATE_DIR}/operation.lock"
+  [[ -d "${BREWAU_STAGING_DIR}" ]] || return 0
+  pending="$(find -P "${BREWAU_STAGING_DIR}" -maxdepth 1 \
+    \( -name 'app-copy.*' -o -name 'unlink-copy.*' -o -name 'prefix-links.*' \) -print -quit)" || return 1
+  [[ -n "${pending}" ]] || return 0
+  # cmd_finish_install already holds the operation lock.
+  if [[ "${BREWAU_FINISH_SELF_UPDATE:-0}" == 1 ]]; then restore_apps; return; fi
+  [[ -e "${lock}" || -L "${lock}" ]] ||
+    /usr/bin/install -o "${BREWAU_USER}" -g "${BREWAU_GROUP}" -m 0600 /dev/null "${lock}" || return 1
+  SETUP_LOCK="${lock}" SETUP_LOCK_OWNER="$(id -u "${BREWAU_USER}")" \
+    with_setup_lock 10 /bin/bash -p -c 'BREWAU_SETUP_TEST=1; source "$1"; BREWAU_APPS_BASELINE="$2"; restore_apps || exit 1' \
+      brewau "${BREWAU_LIBEXEC}/brewau-setup" "${BREWAU_APPS_BASELINE}"
 }
 
 protect_cask_apps() {
@@ -701,7 +929,7 @@ cmd_finish_install() {
   if [[ "${1:-}" == --after-self-update ]]; then
     uid="$(id -u "${BREWAU_USER}")"
     SETUP_LOCK="${BREWAU_STATE_DIR}/operation.lock" SETUP_LOCK_OWNER="${uid}" \
-      with_setup_lock 10 /bin/bash -p -c 'BREWAU_SETUP_TEST=1; source "$1"; BREWAU_NO_DEFER=1 BREWAU_FINISH_SELF_UPDATE=1 cmd_install' \
+      with_setup_lock 1800 /bin/bash -p -c 'BREWAU_SETUP_TEST=1; source "$1"; BREWAU_NO_DEFER=1 BREWAU_FINISH_SELF_UPDATE=1 cmd_install' \
         brewau "${BREWAU_LIBEXEC}/brewau-setup" ||
       brewau_die "deferred setup did not finish. Run sudo brewau repair"
   else
@@ -790,14 +1018,18 @@ cmd_install() {
   done
 
   write_system_files
-  write_sudoers
   write_brew_env
   sync_tap_trust
   # Only the first install takes apps as they are; `repair` must not quietly
   # accept one that was swapped since.
   BREWAU_APPS_BASELINE="${first_install}"
+  restore_staged_apps ||
+    log "WARNING: not every app an interrupted run left in ${BREWAU_STAGING_DIR} is back; run sudo brewau repair when brewau is idle"
   protect_cask_apps
   BREWAU_APPS_BASELINE=0
+  # After the apps: this file is how a retry tells a finished first install (see
+  # first_install). Nothing above needs it; root may run commands as _brewau anyway.
+  write_sudoers
   "${BREWAU_LIBEXEC}/brewau-agent" completions
   setup_users_shells
   write_launchdaemon
@@ -958,7 +1190,7 @@ cmd_move_service_data() {
 cmd_trust_app() {
   require_root
   local app="${1%/}" state team
-  [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}" != *..* ]] || brewau_die "not an app in ${BREWAU_APPDIR}: ${app}"
+  [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}/" != */../* ]] || brewau_die "not an app in ${BREWAU_APPDIR}: ${app}"
   state="$(brewau_app_state "${app}")"
   if [[ ! -e "${app}" && ! -L "${app}" ]]; then
     rm -f "${state}.untrusted" "${state}.team"
@@ -1246,6 +1478,10 @@ cmd_uninstall() {
     if [[ "${tree}" != "${current_tree}" ]]; then rm -f "${UNINSTALL_PROGRESS}" || return 1; fi
   fi
 
+  # The staging directory is deleted below, and restored apps are handed back with the others.
+  restore_staged_apps ||
+    brewau_die "could not put back every app an interrupted run left in ${BREWAU_STAGING_DIR}. Follow the messages above, then run uninstall again"
+
   if [[ ! -e "${UNINSTALL_PROGRESS}" ]]; then
     if [[ ${return_homebrew} == 1 ]]; then
       prefix_check_locked || brewau_die "could not verify that ${HOMEBREW_PREFIX_PATH} is protected"
@@ -1260,6 +1496,12 @@ cmd_uninstall() {
     fi
   fi
   if [[ ${return_homebrew} == 1 ]]; then
+    # Until return_prefix has opened a directory, hard links can still be replaced safely.
+    if ! grep -q '^ready' "${UNINSTALL_PROGRESS}" 2>/dev/null; then
+      prefix_check_locked || brewau_die "could not verify that ${HOMEBREW_PREFIX_PATH} is protected"
+      prefix_permission_change --uninstall prefix_unlink_shared "${uid}" ||
+        brewau_die "could not separate hard links in ${HOMEBREW_PREFIX_PATH}"
+    fi
     log "returning ${HOMEBREW_PREFIX_PATH} to ${owner}"
     return_prefix "${uid}" 80 || brewau_die "could not return ${HOMEBREW_PREFIX_PATH} to ${owner}"
   else
@@ -1337,7 +1579,7 @@ with_setup_lock() {
 
 if [[ -z "${BREWAU_SETUP_TEST:-}" ]]; then
   case "${1:-}" in
-    install | package-install | reload | uninstall | finish-install)
+    install | package-install | reload | uninstall | finish-install | trust-app)
       # Launchd can start the deferred install before postinstall has released the lock.
       setup_lock_wait=0
       [[ "$1" == finish-install ]] && setup_lock_wait=30

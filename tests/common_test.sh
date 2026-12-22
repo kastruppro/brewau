@@ -303,6 +303,11 @@ check "no" "$(brewau_app_needs_protection "${APP}" && echo yes || echo no)" "and
 check "777 777 777" "$(stat -f '%Lp' "${OUTSIDE}" "${OUTSIDE}/deep" "${OUTSIDE}/deep/target" | tr '\n' ' ' | sed 's/ $//')" \
   "targets of symlinks inside the app are untouched"
 check "fail" "$( (brewau_lock_app "${WORK}/outside") && echo ok || echo fail)" "paths outside the app directory are refused"
+mkdir -p "${BREWAU_APPDIR}/0 A.D..app/Contents"
+check "ok" "$( (brewau_lock_app "${BREWAU_APPDIR}/0 A.D..app") && echo ok || echo fail)" "an app name may contain two dots"
+check "fail" "$( (brewau_lock_app "${BREWAU_APPDIR}/../${BREWAU_APPDIR##*/}/0 A.D..app") && echo ok || echo fail)" "a path with a .. component is refused"
+check "yes no" "$(pending_app_path "${BREWAU_APPDIR}/0 A.D..app" && echo yes || echo no) $(pending_app_path "${BREWAU_APPDIR}/../0.app" && echo yes || echo no)" \
+  "the pending queue makes the same difference"
 
 # Another run (or an admin) puts something at the app's path while it is staged.
 APP="${BREWAU_APPDIR}/Raced.app"
@@ -335,6 +340,7 @@ check "777" "$(stat -f '%Lp' "${APP}/Contents/Stuck/run")" "and leaves files in 
 chflags nouchg "${APP}/Contents/Stuck"
 
 # A hard-linked file is replaced by a copy, so the other file is unaffected.
+brewau_unlink_copy() { printf '%s\0' "$1" | brewau_unlink_copies 2>/dev/null; }
 mkdir -p "${BREWAU_APPDIR}/Linked.app/Contents"
 echo data >"${OUTSIDE}/shared"
 ln "${OUTSIDE}/shared" "${BREWAU_APPDIR}/Linked.app/Contents/shared"
@@ -346,6 +352,44 @@ chflags uchg "${OUTSIDE}/shared"
 check "fail" "$(brewau_unlink_copy "${BREWAU_APPDIR}/Linked.app/Contents/flagged" && echo ok || echo fail)" \
   "a hard link with user flags is left alone"
 chflags nouchg "${OUTSIDE}/shared"
+# Symlinks can have several links too; the copy must be the link, not what it points at.
+ln -s "${OUTSIDE}/deep/target" "${OUTSIDE}/symlink"
+ln -P "${OUTSIDE}/symlink" "${BREWAU_APPDIR}/Linked.app/Contents/symlink"
+check "ok" "$(brewau_unlink_copy "${BREWAU_APPDIR}/Linked.app/Contents/symlink" && echo ok || echo fail)" "a hard-linked symlink is replaced"
+check "${OUTSIDE}/deep/target 1 1" "$(readlink "${BREWAU_APPDIR}/Linked.app/Contents/symlink") $(stat -f '%l' "${OUTSIDE}/symlink" "${BREWAU_APPDIR}/Linked.app/Contents/symlink" | paste -sd ' ' -)" \
+  "by a symlink of its own, without reading its target"
+ln -s "${OUTSIDE}/deep" "${OUTSIDE}/dirlink"
+ln -P "${OUTSIDE}/dirlink" "${BREWAU_APPDIR}/Linked.app/Contents/dirlink"
+check "ok target" "$(brewau_unlink_copy "${BREWAU_APPDIR}/Linked.app/Contents/dirlink" && echo ok || echo fail) $(ls -A "${OUTSIDE}/deep")" \
+  "replacing a symlink to a directory puts nothing in that directory"
+echo tool >"${OUTSIDE}/setid"
+chmod 6775 "${OUTSIDE}/setid"
+ln "${OUTSIDE}/setid" "${BREWAU_APPDIR}/Linked.app/Contents/setid"
+brewau_unlink_copy "${BREWAU_APPDIR}/Linked.app/Contents/setid"
+check "106775 1" "$(stat -f '%p %l' "${BREWAU_APPDIR}/Linked.app/Contents/setid")" "the copy keeps its mode and set-ID bits"
+mkfifo "${OUTSIDE}/fifo"
+ln "${OUTSIDE}/fifo" "${BREWAU_APPDIR}/Linked.app/Contents/fifo"
+brewau_unlink_copy "${BREWAU_APPDIR}/Linked.app/Contents/fifo" & fifo_pid=$!
+( sleep 2; kill "${fifo_pid}" 2>/dev/null ) >/dev/null 2>&1 & fifo_timer=$!
+disown "${fifo_timer}"
+wait "${fifo_pid}" 2>/dev/null
+check "1" "$?" "a hard-linked FIFO is refused instead of being read"
+kill "${fifo_timer}" 2>/dev/null
+pkill -f "${WORK}/.*/fifo" # A copy that did read it blocks forever.
+rm -f "${OUTSIDE}/fifo" "${BREWAU_APPDIR}/Linked.app/Contents/fifo"
+check "" "$(ls -A "${BREWAU_STAGING_DIR}"; find "${BREWAU_APPDIR}/Linked.app" -name '.brewau-copy*')" "copies leave nothing behind"
+# A copy that is cut short must not leave an extra file in a (signed) bundle.
+ln -f "${OUTSIDE}/shared" "${BREWAU_APPDIR}/Linked.app/Contents/shared"
+printf '#!/bin/sh\nkill -KILL $PPID\n' >"${WORK}/killed-copy"
+chmod +x "${WORK}/killed-copy"
+interrupted_copy() (
+  eval "$(declare -f brewau_unlink_copies | sed "s#/bin/cp#${WORK}/killed-copy#")"
+  brewau_unlink_copy "$1"
+)
+interrupted_copy "${BREWAU_APPDIR}/Linked.app/Contents/shared" 2>/dev/null
+check "3 " "$(stat -f %l "${OUTSIDE}/shared") $(find "${BREWAU_APPDIR}/Linked.app" -name '.brewau-copy*')" \
+  "an interrupted copy leaves the original and no extra file beside it"
+rm -rf "${BREWAU_STAGING_DIR:?}"/*
 check "fail" "$( (brewau_lock_app "${BREWAU_APPDIR}/Link.app") && echo ok || echo fail)" "a symlinked app is refused"
 
 # Native macOS denial formats reproduced with sandbox-exec on disposable files.

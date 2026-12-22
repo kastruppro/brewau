@@ -66,6 +66,11 @@ check "yes" "$([[ "${got}" == *"multiply linked entry: ${HOMEBREW_PREFIX_PATH}/s
   "uninstall identifies the shared inode"
 check "644 755" "$(stat -f '%Lp' "${WORK}/outside/target" "${HOMEBREW_PREFIX_PATH}/var/with  spaces " | tr '\n' ' ' | sed 's/ $//')" \
   "hard-link preflight leaves file modes unchanged"
+BREWAU_STAGING_DIR="${WORK}"
+got="$(prefix_unlink_shared "$(id -u)" 2>&1 && return_prefix "$(id -u)" "$(id -g)" 2>&1)"
+check "0 " "$? ${got}" "uninstall continues after the shared entry got a copy of its own"
+check "644 666 775" "$(stat -f '%Lp' "${WORK}/outside/target" "${HOMEBREW_PREFIX_PATH}/shared" "${HOMEBREW_PREFIX_PATH}/var/with  spaces " | paste -sd ' ' -)" \
+  "and restores the recorded modes without touching the outside file"
 
 # --- trust-app ---------------------------------------------------------------
 require_root() { :; }
@@ -82,7 +87,376 @@ check "no -" "$([[ -e "${STATE}.untrusted" ]] && echo yes || echo no) $(cut -f 2
   "trusting an app clears the mark and records it afresh"
 check "755" "$(stat -f '%Lp' "${BREWAU_APPDIR}/Odd.app/Contents")" "and locks it"
 check "" "$(brewau_acl "${BREWAU_APPDIR}/Odd.app")" "and leaves it without a pin ACL"
+mkdir -p "${BREWAU_APPDIR}/0 A.D..app/Contents"
+check "ok" "$( (cmd_trust_app "${BREWAU_APPDIR}/0 A.D..app") >/dev/null 2>&1 && echo ok || echo fail)" "two dots in an app's name are not a path to the parent"
+rm -rf "${BREWAU_APPDIR}/0 A.D..app"
+check "fail" "$( (cmd_trust_app "${BREWAU_APPDIR}/../Applications/Odd.app") 2>/dev/null && echo ok || echo fail)" "a .. path component is refused"
 check "fail" "$( (cmd_trust_app "${WORK}/elsewhere.app") 2>/dev/null && echo ok || echo fail)" "apps outside the app directory are refused"
+
+# --- apps left in staging by an interrupted lock -----------------------------
+STAGED="${WORK}/staged"
+staged_app() {
+  /bin/chmod -RN "${STAGED}" "${BREWAU_APPDIR}/Lost.app" 2>/dev/null
+  rm -rf "${STAGED}" "${BREWAU_APPDIR}/Lost.app" "${BREWAU_APP_STATE_DIR}"
+  mkdir -p "${STAGED}" "${BREWAU_APPDIR}/Lost.app/Contents"
+  echo original >"${BREWAU_APPDIR}/Lost.app/Contents/run"
+  chmod 777 "${BREWAU_APPDIR}/Lost.app/Contents"
+}
+# Kills the shell that locks the app when it reaches command $1 (ditto or a later mv).
+interrupted_lock() (
+  BREWAU_STAGING_DIR="${STAGED}"
+  local at="$1"
+  ditto() {
+    if [[ "${at}" == ditto ]]; then mkdir -p "$2/Contents"; /bin/sh -c 'kill -KILL $PPID'; fi
+    /usr/bin/ditto "$@"
+  }
+  mv() {
+    /bin/mv "$@"
+    if [[ "${at}" == placed && "$2" == */new/* ]]; then /bin/sh -c 'kill -KILL $PPID'; fi
+  }
+  # Halfway through deleting the original, whichever command does that.
+  rm() {
+    local arg original
+    for arg in "$@"; do
+      for original in "${arg}" "${arg}/done/Lost.app"; do
+        [[ "${at}" == cleanup && "${original}" == */done/Lost.app && -d "${original}" ]] || continue
+        /bin/rm -f "${original}/Contents/run"
+        /bin/sh -c 'kill -KILL $PPID'
+      done
+    done
+    /bin/rm "$@"
+  }
+  brewau_lock_app "${LOST:-${BREWAU_APPDIR}/Lost.app}"
+)
+restore_fixture() (
+  BREWAU_STAGING_DIR="${STAGED}"
+  brewau_app_team() { [[ -n "${MOCK_TEAM:-}" ]] && echo "${MOCK_TEAM}"; }
+  BREWAU_APPS_BASELINE="${1:-0}"
+  restore_apps
+)
+lost_state() {
+  printf '%s %s %s' "$(cat "${BREWAU_APPDIR}/Lost.app/Contents/run" 2>/dev/null || echo gone)" \
+    "$(brewau_app_untrusted "${BREWAU_APPDIR}/Lost.app" && echo untrusted || echo unmarked)" "$(ls -A "${STAGED}" | wc -l | tr -d ' ')"
+}
+staged_app
+interrupted_lock ditto 2>/dev/null
+check "gone unmarked 1" "$(lost_state)" "a killed lock leaves the app in staging only"
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "restoring puts it back and cleans up"
+check "755" "$(stat -f %Lp "${BREWAU_APPDIR}/Lost.app/Contents")" "locked, like the interrupted run would have"
+staged_app
+interrupted_lock ditto 2>/dev/null
+restore_fixture >/dev/null 2>&1
+check "original untrusted 0" "$(lost_state)" "a restored app without the recorded signature is not trusted"
+staged_app
+interrupted_lock ditto 2>/dev/null
+restore_fixture 1 >/dev/null 2>&1
+check "original unmarked 0" "$(lost_state)" "a first install takes it as it is"
+staged_app
+interrupted_lock ditto 2>/dev/null
+( ditto() { return 1; }; restore_fixture ) >/dev/null 2>&1
+check "original untrusted 0" "$(lost_state)" "an app that was locked but not copied afresh comes back untrusted"
+
+# Killed after the copy was placed: the leftover is only the old original.
+staged_app
+interrupted_lock placed 2>/dev/null
+check "original unmarked 1" "$(lost_state)" "a lock killed after placing the copy leaves the old one in staging"
+rm -rf "${BREWAU_APPDIR}/Lost.app"
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "the old one is only deleted while the app is in place, otherwise it goes back"
+staged_app
+interrupted_lock placed 2>/dev/null
+restore_fixture >/dev/null 2>&1
+check "original untrusted 0" "$(lost_state)" "an app killed before its signature check is checked by the restore"
+staged_app
+interrupted_lock cleanup 2>/dev/null
+check "original unmarked 1" "$(lost_state)" "a lock killed while it deletes the original leaves staging behind"
+restore_fixture >/dev/null 2>&1
+check "original untrusted 0" "$(lost_state)" "and the restore still checks the app's signature"
+staged_app
+mkdir -p "${STAGED}/no-done" "${STAGED}/empty-done/done"
+touch "${STAGED}/no-done/app" "${STAGED}/empty-done/app"
+check "0 0 0" "$(brewau_drop_staging "${STAGED}/no-done"; echo "$?") $(brewau_drop_staging "${STAGED}/empty-done"; echo "$?") $(ls -A "${STAGED}" | wc -l | tr -d ' ')" \
+  "staging without an original, or with an empty done/, is deleted too"
+staged_app
+interrupted_lock placed 2>/dev/null
+restore_fixture 1 >/dev/null 2>&1
+check "original unmarked 0" "$(lost_state)" "except on a first install"
+
+# Something else took its place: neither is overwritten or deleted.
+staged_app
+interrupted_lock ditto 2>/dev/null
+mkdir -p "${BREWAU_APPDIR}/Lost.app/Contents"
+echo other >"${BREWAU_APPDIR}/Lost.app/Contents/run"
+got="$(restore_fixture 2>&1)"
+check "1 other unmarked 1 yes" "$? $(lost_state) $([[ "${got}" == *"${STAGED}/app-copy."*"/old/Lost.app"* ]] && echo yes || echo "${got}")" \
+  "with an app in both places the staged one is kept and named"
+# Even a dangling symlink occupies the place.
+rm -rf "${BREWAU_APPDIR}/Lost.app"
+ln -s "${WORK}/nowhere" "${BREWAU_APPDIR}/Lost.app"
+restore_fixture >/dev/null 2>&1
+check "1 1 ${WORK}/nowhere" "$? $(ls -A "${STAGED}" | wc -l | tr -d ' ') $(readlink "${BREWAU_APPDIR}/Lost.app")" "a symlink there is not replaced"
+
+# macOS refuses to put it back, then allows it: the mark brewau set itself goes.
+refused_restore() (
+  mv() { [[ "$1" != -h ]] || { echo "mv: $3: Operation not permitted" >&2; return 1; }; /bin/mv "$@"; }
+  restore_fixture
+)
+staged_app
+interrupted_lock ditto 2>/dev/null
+MOCK_TEAM=TEAM1 refused_restore >/dev/null 2>&1
+check "1 gone unmarked 1" "$? $(lost_state)" "an app that could not go back is not left marked untrusted"
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "and a signed one is trusted once it does"
+staged_app
+interrupted_lock ditto 2>/dev/null
+brewau_write_state "$(brewau_app_state "${BREWAU_APPDIR}/Lost.app").untrusted" earlier
+MOCK_TEAM=TEAM1 refused_restore >/dev/null 2>&1
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "original untrusted 0" "$(lost_state)" "a mark from before stays"
+
+# The app goes back to the folder it came from, unless that now leads elsewhere.
+staged_app
+mkdir -p "${BREWAU_APPDIR}/Sub" "${WORK}/elsewhere"
+/bin/mv "${BREWAU_APPDIR}/Lost.app" "${BREWAU_APPDIR}/Sub/0 A.D..app"
+LOST="${BREWAU_APPDIR}/Sub/0 A.D..app" interrupted_lock ditto 2>/dev/null
+check "${BREWAU_APPDIR}/Sub/0 A.D..app" "$(cat "${STAGED}"/app-copy.*/app)" "staging records the app's path"
+check "700" "$(stat -f %Lp "${STAGED}"/app-copy.*)" "where only root can read it"
+rmdir "${BREWAU_APPDIR}/Sub"
+ln -s "${WORK}/elsewhere" "${BREWAU_APPDIR}/Sub"
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "1 " "$? $(ls -A "${WORK}/elsewhere")" "an app is not restored through a symlinked folder"
+/bin/rm "${BREWAU_APPDIR}/Sub"
+mkdir "${BREWAU_APPDIR}/Sub"
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original no" "$? $(cat "${BREWAU_APPDIR}/Sub/0 A.D..app/Contents/run") $([[ -e "${BREWAU_APPDIR}/0 A.D..app" ]] && echo yes || echo no)" \
+  "an app in a subfolder is restored there, also with two dots in its name"
+rm -rf "${BREWAU_APPDIR}/Sub" "${WORK}/elsewhere"
+for bad_path in "${WORK}/outside/Lost.app" "${BREWAU_APPDIR}/../Lost.app" "${BREWAU_APPDIR}/Other.app" ""; do
+  staged_app
+  interrupted_lock ditto 2>/dev/null
+  printf '%s' "${bad_path}" >"$(echo "${STAGED}"/app-copy.*)/app"
+  restore_fixture >/dev/null 2>&1
+  check "1 gone unmarked 1" "$? $(lost_state)" "a recorded path that is not this app's is refused: '${bad_path##*/}'"
+done
+staged_app
+interrupted_lock ditto 2>/dev/null
+/bin/rm -f "${STAGED}"/app-copy.*/app
+got="$(MOCK_TEAM=TEAM1 restore_fixture 2>&1)"
+check "original unmarked 0 yes" "$(lost_state) $([[ "${got}" == *"did not record"* ]] && echo yes || echo "${got}")" \
+  "a leftover of an older version goes to the app directory, and says so"
+
+# Kill it before every single command: the whole app is always in its place or in old/.
+kill_at() (
+  local kill_step=0 kill_at="$1" main
+  shift
+  BREWAU_STAGING_DIR="${STAGED}"
+  brewau_lock_tree() { /bin/chmod 755 "$1/Contents"; }
+  brewau_app_needs_protection() { [[ "$(stat -f %Lp "$1/Contents")" == 777 ]]; }
+  brewau_app_team() { [[ -n "${MOCK_TEAM:-}" ]] && echo "${MOCK_TEAM}"; }
+  pgrep() { return 1; }
+  ditto() {
+    [[ -z "${MOCK_DITTO_FAILS:-}" ]] || return 1
+    mkdir -p "$2/Contents" && /bin/cp "$1/Contents/run" "$2/Contents/" && /bin/cp "$1/Contents/two" "$2/Contents/"
+  }
+  # Deletes in separate steps, as an interrupted rm -rf would.
+  rm() {
+    local arg entry
+    for arg in "$@"; do
+      [[ "${arg}" != -* ]] || continue
+      if [[ -d "${arg}" ]]; then for entry in "${arg}"/*; do /bin/rm -rf "${entry}"; done; fi
+      /bin/rm -rf "${arg}"
+    done
+  }
+  main="$(exec /bin/sh -c 'echo $PPID')"
+  # Between two commands that change nothing a kill makes no difference.
+  local changes='^(/bin/)?(mv|rm|cp|mkdir|rmdir|touch|chmod|mktemp|ditto|printf .*>)'
+  next_step() {
+    [[ "${BASH_COMMAND}" =~ ${changes} ]] || return 0
+    kill_step=$((kill_step + 1))
+    [[ ${kill_step} -ne ${kill_at} ]] || /bin/sh -c "kill -KILL ${main} \$PPID"
+  }
+  /bin/rm -f "${WORK}/completed"
+  set -T
+  trap next_step DEBUG
+  "$@"
+  trap - DEBUG
+  touch "${WORK}/completed"
+)
+whole_app() {
+  local app
+  for app in "${BREWAU_APPDIR}/Lost.app" "${STAGED}"/app-copy.*/old/Lost.app; do
+    [[ "$(cat "${app}/Contents/run" "${app}/Contents/two" 2>/dev/null)" == $'original\ntwo' ]] && return 0
+  done
+  return 1
+}
+kill_fixture() { staged_app; echo two >"${BREWAU_APPDIR}/Lost.app/Contents/two"; }
+# $1 names the sweep, $2 is the state it starts from. After each kill a normal
+# restore follows. Prints the steps that broke a rule.
+kill_sweep() {
+  local n broken="" got start="$2"
+  for ((n = 1; n < 60; n++)); do
+    kill_fixture
+    case "${start}" in
+      lock) kill_at "${n}" brewau_lock_app "${BREWAU_APPDIR}/Lost.app" >/dev/null 2>&1 ;;
+      *)
+        kill_at 0 true
+        /bin/mkdir -p "${STAGED}/app-copy.AAAAAA/new/Lost.app/Contents" "${STAGED}/app-copy.AAAAAA/old"
+        /bin/chmod 700 "${STAGED}/app-copy.AAAAAA"
+        /bin/mv "${BREWAU_APPDIR}/Lost.app" "${STAGED}/app-copy.AAAAAA/old/"
+        printf '%s' "${BREWAU_APPDIR}/Lost.app" >"${STAGED}/app-copy.AAAAAA/app"
+        [[ "${start}" != copied ]] || touch "${STAGED}/app-copy.AAAAAA/copied"
+        MOCK_DITTO_FAILS="${sweep_ditto_fails:-}" kill_at "${n}" restore_apps >/dev/null 2>&1
+        ;;
+    esac
+    [[ ! -e "${WORK}/completed" ]] || break
+    whole_app || broken+=" lost:${n}"
+    local leftover="" locked=""
+    [[ -z "$(ls -A "${STAGED}")" || ! -s "$(echo "${STAGED}"/app-copy.*)/app" ]] || leftover=1
+    kill_at 0 restore_apps >/dev/null 2>&1
+    got="$(lost_state)"
+    [[ "$(stat -f %Lp "${BREWAU_APPDIR}/Lost.app/Contents")" == 777 ]] || locked=1
+    case "${got}" in
+      # Unmarked is right for a signed app, one that still gets the normal check, and
+      # one whose own run was only cleaning up.
+      "original unmarked 0") [[ -n "${MOCK_TEAM}" || -z "${locked}" || -z "${leftover}" ]] || broken+=" trusted:${n}" ;;
+      "original untrusted 0") [[ -z "${MOCK_TEAM}" || -n "${sweep_ditto_fails:-}" ]] || broken+=" untrusted:${n}" ;;
+      *) broken+=" ${n}:${got// /-}" ;;
+    esac
+    whole_app || broken+=" gone:${n}"
+  done
+  [[ ${n} -gt 8 && ${n} -lt 60 ]] || broken+=" steps:${n}"
+  echo "$1:${broken}"
+}
+check "lock signed:" "$(MOCK_TEAM=TEAM1 kill_sweep "lock signed" lock 2>/dev/null)" "a lock killed at any step loses nothing and stays trusted"
+check "lock changed:" "$(MOCK_TEAM="" kill_sweep "lock changed" lock 2>/dev/null)" "nor does it make a changed app trusted"
+check "restore:" "$(MOCK_TEAM=TEAM1 kill_sweep restore partial 2>/dev/null)" "a restore killed at any step loses nothing"
+check "restore copied:" "$(MOCK_TEAM=TEAM1 kill_sweep "restore copied" copied 2>/dev/null)" "also when the first run had finished its copy"
+check "restore changed:" "$(MOCK_TEAM="" kill_sweep "restore changed" partial 2>/dev/null)" "and never makes a changed app trusted"
+check "restore failing:" "$(sweep_ditto_fails=1; MOCK_TEAM=TEAM1 kill_sweep "restore failing" partial 2>/dev/null)" "nor does one whose copy fails lose it"
+
+# An app only in new/ is an unfinished copy; the original is not in staging.
+staged_app
+mkdir -p "${STAGED}/app-copy.AAAAAA/old" "${STAGED}/app-copy.AAAAAA/new/Lost.app/Contents"
+rm -rf "${BREWAU_APPDIR}/Lost.app"
+restore_fixture >/dev/null 2>&1
+check "0 gone unmarked 0" "$? $(lost_state)" "an unfinished copy alone is discarded, not installed"
+
+# Names and links in staging are not trusted.
+staged_app
+rm -rf "${BREWAU_APPDIR}/Lost.app"
+mkdir -p "${STAGED}/app-copy.BBBBBB/old" "${STAGED}/app-copy.CCCCCC/old/Lost.app" "${STAGED}/app-copy.DDDDDD/old/tool" \
+  "${WORK}/planted/old/Lost.app/Contents"
+ln -s "${WORK}/planted/old/Lost.app" "${STAGED}/app-copy.BBBBBB/old/Lost.app"
+chmod 777 "${STAGED}/app-copy.CCCCCC"
+ln -s "${WORK}/planted" "${STAGED}/app-copy.EEEEEE"
+restore_fixture >/dev/null 2>&1
+check "1 gone unmarked 4 yes" "$? $(lost_state) $([[ -d "${WORK}/planted/old/Lost.app/Contents" ]] && echo yes)" \
+  "symlinks, writable staging directories and other names are left alone"
+rm -rf "${WORK}/planted"
+
+# A process that still works on the staged app means it is not a leftover.
+staged_app
+interrupted_lock ditto 2>/dev/null
+/usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
+sleep 0.3
+restore_fixture >/dev/null 2>&1
+check "1 gone unmarked 1" "$? $(lost_state)" "an app another process still works on is left alone"
+kill "${staging_pid}" 2>/dev/null
+wait "${staging_pid}" 2>/dev/null
+# Any user can put that path in a command line; only root's processes count (here: this user's).
+got="$(
+  pgrep() { printf '%s\n' "$*" >"${WORK}/pgrep-args"; return 1; }
+  MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+  lost_state
+)"
+check "original unmarked 0 yes" "${got} $(grep -q -- "^-u $(id -u) -f " "${WORK}/pgrep-args" && echo yes || cat "${WORK}/pgrep-args")" \
+  "another user's process cannot block a restore"
+plain_staged="${STAGED}"
+STAGED="${WORK}/sta+ged(1)"
+staged_app
+interrupted_lock ditto 2>/dev/null
+/usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
+sleep 0.3
+restore_fixture >/dev/null 2>&1
+check "1 gone unmarked 1" "$? $(lost_state)" "the path is matched literally"
+kill "${staging_pid}" 2>/dev/null
+wait "${staging_pid}" 2>/dev/null
+rm -rf "${STAGED}"
+STAGED="${plain_staged}"
+
+# Restoring needs the operation lock, which every other staging run holds.
+restore_locked() (
+  BREWAU_STAGING_DIR="${STAGED}"
+  BREWAU_STATE_DIR="${WORK}/lock-state"
+  BREWAU_GROUP="$(id -gn)"
+  mkdir -p "${BREWAU_STATE_DIR}"
+  restore_apps() { echo "restored"; }
+  with_setup_lock() {
+    echo "${SETUP_LOCK##*/} ${SETUP_LOCK_OWNER} $1 $(stat -f '%Lp' "${SETUP_LOCK}") ${*: -1}"
+    [[ "${MOCK_BUSY:-}" != 1 ]]
+  }
+  BREWAU_APPS_BASELINE=1
+  restore_staged_apps
+)
+mkdir -p "${STAGED}/app-copy.AAAAAA"
+check "operation.lock $(id -u) 10 600 1" "$(restore_locked)" "apps are restored under the operation lock"
+check "1" "$(MOCK_BUSY=1; restore_locked >/dev/null; echo "$?")" "a busy lock restores nothing and is reported"
+check "restored" "$(BREWAU_FINISH_SELF_UPDATE=1; restore_locked)" "deferred setup already holds that lock"
+rm -rf "${STAGED:?}"/*
+check "" "$(MOCK_BUSY=1; restore_locked)" "without leftovers the lock is not needed"
+dispatch="$(sed -n '/^if \[\[ -z "${BREWAU_SETUP_TEST/,$p' "${PAYLOAD}/libexec/brewau-setup")"
+check "yes" "$(grep -Eq '^ *install \|.*\| trust-app\b.*\)$' <<<"${dispatch}" && echo yes)" \
+  "trust-app, which stages apps too, holds the setup lock"
+check "0" "$( (BREWAU_STAGING_DIR="${WORK}/deleted"; restore_staged_apps); echo "$?")" "an uninstall that already deleted the staging directory can be resumed"
+
+# Uninstall puts the app back before it hands apps over and deletes the staging directory.
+uninstall_staged() (
+  BREWAU_ROOT="${WORK}/uninstall-root"
+  BREWAU_STAGING_DIR="${BREWAU_ROOT}/var"
+  UNINSTALL_PROGRESS="${BREWAU_ROOT}/etc/uninstall-progress"
+  ORIGINAL_OWNER_FILE="${BREWAU_ROOT}/etc/original-owner"
+  HOMEBREW_PREFIX_PATH="${WORK}/uninstall-prefix"
+  BREWAU_SUDOERS="${WORK}/uninstall-sudoers" BREWAU_PLIST="${WORK}/none" FINISH_PLIST="${WORK}/none"
+  BREWAU_PATHS_D="${WORK}/none" NEWSYSLOG_CONF="${WORK}/none"
+  mkdir -p "${BREWAU_ROOT}/etc" "${HOMEBREW_PREFIX_PATH}"
+  /bin/mv "${STAGED}" "${BREWAU_STAGING_DIR}" || return 1
+  id -un >"${ORIGINAL_OWNER_FILE}"
+  # Never touch anything outside the test directory.
+  rm() { local arg; for arg in "$@"; do [[ "${arg}" != "${WORK}"/* ]] || /bin/rm -rf "${arg}"; done; }
+  id() { if [[ "$1" == -G ]]; then echo 80; else /usr/bin/id "$@"; fi; }
+  brewau_managed() { return 1; }
+  launchctl() { [[ "$*" == "print system" ]]; }
+  prefix_unlink_shared() { echo "unlinked for $1" >"${WORK}/unlinked"; }
+  [[ -z "${MOCK_PROGRESS:-}" ]] || printf "${MOCK_PROGRESS}" "$(stat -f '%d:%i' "${HOMEBREW_PREFIX_PATH}")" >"${UNINSTALL_PROGRESS}"
+  for f in dscl dseditgroup pkgutil dscacheutil stop_service_processes restore_users remove_brew_env \
+    prefix_check_locked prefix_check_parent return_prefix; do eval "${f}() { :; }"; done
+  return_cask_apps() { [[ -d "${BREWAU_APPDIR}/Lost.app" ]] && echo "returned"; }
+  restore_staged_apps() { restore_fixture; }
+  restore_fixture() { brewau_app_team() { return 1; }; restore_apps; }
+  cmd_uninstall
+)
+staged_app
+interrupted_lock ditto 2>/dev/null
+got="$(uninstall_staged 2>&1)"
+check "0 original yes no" "$? $(cat "${BREWAU_APPDIR}/Lost.app/Contents/run" 2>/dev/null) $(grep -qx returned <<<"${got}" && echo yes || echo "${got}") $([[ -e "${WORK}/uninstall-root" ]] && echo yes || echo no)" \
+  "uninstall restores a staged app before it deletes the staging directory"
+staged_app
+interrupted_lock ditto 2>/dev/null
+mkdir -p "${BREWAU_APPDIR}/Lost.app"
+got="$(uninstall_staged 2>&1)"
+check "1 1" "$? $(find "${WORK}/uninstall-root/var" -path '*/old/Lost.app' | wc -l | tr -d ' ')" \
+  "uninstall stops rather than delete an app it could not put back"
+rm -rf "${WORK}/uninstall-root" "${BREWAU_APPDIR}/Lost.app"
+# An uninstall that earlier stopped at a hard link has written only the header.
+mkdir -p "${STAGED}"
+check "unlinked for $(id -u)" "$(MOCK_PROGRESS='prefix\t%s\t501\t80\n' uninstall_staged >/dev/null 2>&1; cat "${WORK}/unlinked")" \
+  "uninstall separates hard links before it returns any directory, also on a retry"
+rm -f "${WORK}/unlinked"
+mkdir -p "${STAGED}"
+check "vanilla" "$(MOCK_PROGRESS='prefix\t%s\t501\t80\nready\t1:1\tx\n' uninstall_staged 2>&1 | grep -o vanilla; cat "${WORK}/unlinked" 2>/dev/null)" \
+  "but not once a directory may belong to the owner again"
+rm -rf "${WORK}/uninstall-prefix" "${STAGED}"
 
 # --- prefix ownership: repair only mismatched entries ------------------------
 mkdir -p "${WORK}/tools" "${WORK}/protected-prefix/Cellar/tart/Tart.app/Contents" "${WORK}/external"
@@ -126,6 +500,10 @@ prefix_repair() (
   local group="$1"
   take_over_prefix
 )
+prefix_shared_scan() (
+  HOMEBREW_PREFIX_PATH="${WORK}/protected-prefix"
+  prefix_unlink_shared "" ! -group "${group}"
+)
 got="$(prefix_repair "$(id -gn)" 2>&1)"
 check "0" "$?" "repair succeeds when already-correct app files would reject a chown"
 check "yes" "$([[ ! -e "${WORK}/tools/chown.calls" ]] && echo yes || echo no)" "chown never sees the correctly owned protected bundle"
@@ -138,13 +516,148 @@ check "yes" "$([[ "${got}" == *"${PROTECTED}/Contents/CodeResources"*"Operation 
 check "yes" "$(grep -qxF -- '-h' "${WORK}/tools/chown.calls" && ! grep -qF 'link/marker' "${WORK}/tools/chown.calls" && echo yes)" \
   "ownership changes never follow the prefix symlink"
 
+# A shared inode is never changed: the prefix gets a copy of its own.
+rm -rf "${WORK}/protected-prefix/Cellar/tart"
+rm -f "${WORK}/tools/chown.calls"
+KEG="${WORK}/protected-prefix/Cellar/postgresql"
+LINKS="${WORK}/protected-prefix/Cellar/postgresql/tz"
+mkdir -p "${LINKS}"
+echo marker >"${WORK}/external/marker"
+chmod 664 "${WORK}/external/marker"
 ln "${WORK}/external/marker" "${WORK}/protected-prefix/shared"
-chmod g+w "${WORK}/external/marker"
+echo zone >"${LINKS}/Poland"
+chmod 664 "${LINKS}/Poland"
+ln "${LINKS}/Poland" "${LINKS}/Warsaw"
+ln "${LINKS}/Poland" "${KEG}/with"$'\n'"newline"
+ln -s "${WORK}/external/marker" "${WORK}/external/symlink"
+ln -P "${WORK}/external/symlink" "${LINKS}/symlink"
+: >"${WORK}/prefix-modes"
+external_inode="$(stat -f '%i' "${WORK}/external/marker")"
 got="$(prefix_repair "$(id -gn)" 2>&1)"
-check "1" "$?" "takeover refuses to remove write bits from a shared inode"
-check "yes" "$([[ "${got}" == *"multiply linked entry: ${WORK}/protected-prefix/shared"* ]] && echo yes || echo "${got}")" \
-  "takeover identifies the shared inode"
-check "664" "$(stat -f %Lp "${WORK}/external/marker")" "takeover leaves the external inode alone"
+check "0 " "$? ${got}" "takeover succeeds with hard links inside and outside the prefix"
+check "664 1 ${external_inode} marker" "$(stat -f '%Lp %l %i' "${WORK}/external/marker") $(cat "${WORK}/external/marker")" \
+  "takeover leaves the external inode alone"
+check "644 1 marker" "$(stat -f '%Lp %l' "${WORK}/protected-prefix/shared") $(cat "${WORK}/protected-prefix/shared")" \
+  "and the prefix has a locked copy of it"
+check "644 1 zone 644 1 zone" "$(stat -f '%Lp %l' "${LINKS}/Poland") $(cat "${LINKS}/Poland") $(stat -f '%Lp %l' "${LINKS}/Warsaw") $(cat "${LINKS}/Warsaw")" \
+  "links within the prefix are separated and locked"
+check "644 1" "$(stat -f '%Lp %l' "${KEG}/with"$'\n'"newline")" "also with a newline in the name"
+check "664 ${LINKS}/Poland|664 ${LINKS}/Warsaw|664 ${WORK}/protected-prefix/shared" \
+  "$(grep -F '664 ' "${WORK}/prefix-modes" | sort | paste -sd '|' -)" "the original mode of every copy is recorded for uninstall"
+check "" "$(find "${WORK}" -maxdepth 1 \( -name 'prefix-links.*' -o -name 'unlink-copy.*' \))" "nothing is left in the staging directory"
+# Repair after brew installed another keg with hard links: only the group differs.
+echo two >"${LINKS}/one"
+ln "${LINKS}/one" "${LINKS}/two"
+got="$(group=wheel prefix_shared_scan 2>&1)"
+check "0 1 1" "$? $(stat -f %l "${LINKS}/one" "${LINKS}/two" | paste -sd ' ' -)" "a wrong group alone is enough to separate links"
+
+# Interrupted between two copies: the next run finishes the rest.
+ln -f "${LINKS}/one" "${LINKS}/two"
+ln -f "${LINKS}/one" "${LINKS}/three"
+chmod 664 "${LINKS}/one"
+echo flagged >"${LINKS}/zz-flagged"
+chmod 664 "${LINKS}/zz-flagged"
+ln "${LINKS}/zz-flagged" "${WORK}/external/flagged"
+chflags uchg "${WORK}/external/flagged"
+got="$(prefix_repair "$(id -gn)" 2>&1)"
+check "1 yes" "$? $([[ "${got}" == *"could not replace hard-linked file ${LINKS}/zz-flagged: Operation not permitted"* ]] && echo yes || echo "${got}")" \
+  "takeover stops at a hard link it cannot replace"
+check "664 2" "$(stat -f '%Lp %l' "${WORK}/external/flagged")" "without changing it"
+chflags nouchg "${WORK}/external/flagged"
+got="$(prefix_repair "$(id -gn)" 2>&1)"
+check "0 644 1 644 1 644 1" "$? $(stat -f '%Lp %l' "${LINKS}/one" "${LINKS}/two" "${LINKS}/three" | paste -sd ' ' -)" \
+  "and the next run finishes it"
+
+# A program that writes to a shared file would go on writing to the old inode.
+shared_open() { got="$(prefix_repair "$(id -gn)" 2>&1)"; }
+open_shared() {
+  rm -f "${WORK}/opened"
+  /usr/bin/perl -e 'open(my $f, $ARGV[0], $ARGV[1]) or die; open(my $r, ">", $ARGV[2]); close $r; sleep 60' "$1" "$2" "${WORK}/opened" &
+  open_pid=$!
+  for ((i=0; i<100; i++)); do [[ -e "${WORK}/opened" ]] && break; sleep 0.05; done
+}
+close_shared() { kill "${open_pid}"; wait "${open_pid}" 2>/dev/null; }
+IN_USE="${LINKS}/in use"$'\n'"db"
+for open_mode in '>>' '+<' '<'; do
+  rm -f "${IN_USE}" "${WORK}/external/db"
+  echo data >"${IN_USE}"
+  chmod 664 "${IN_USE}"
+  ln "${IN_USE}" "${WORK}/external/db"
+  open_shared "${open_mode}" "${WORK}/external/db"
+  shared_open
+  status=$?
+  if [[ "${open_mode}" == '<' ]]; then
+    check "0 1" "${status} $(stat -f %l "${IN_USE}")" "a shared file that is only read does not block setup"
+  else
+    check "1 2 yes" "${status} $(stat -f %l "${IN_USE}") $([[ "${got}" == *"in use"*"db is open for writing by perl (pid ${open_pid})"*"Stop that program"* ]] && echo yes || echo "${got}")" \
+      "a shared file open with ${open_mode}, by its other name, is not replaced"
+  fi
+  close_shared
+done
+rm -f "${IN_USE}" "${WORK}/external/db"
+echo 'int sleep(int); int main(void) { return sleep(60); }' >"${WORK}/tool.c"
+/usr/bin/cc -w -o "${WORK}/external/tool" "${WORK}/tool.c"
+chmod 775 "${WORK}/external/tool"
+ln "${WORK}/external/tool" "${LINKS}/tool"
+"${LINKS}/tool" & open_pid=$!
+shared_open
+check "0 1 yes" "$? $(stat -f %l "${LINKS}/tool") $(kill -0 "${open_pid}" 2>/dev/null && echo yes)" "nor does a running program"
+close_shared
+# A linked symlink is not the file it points at.
+echo log >"${WORK}/external/log"
+ln -s "${WORK}/external/log" "${WORK}/external/loglink"
+ln -P "${WORK}/external/loglink" "${LINKS}/loglink"
+chmod -h g+w "${LINKS}/loglink"
+open_shared '>>' "${WORK}/external/log"
+got="$(printf '%s\0' "${LINKS}/loglink" | prefix_check_unused 2>&1)"
+check "0 " "$? ${got}" "an open file behind a linked symlink does not count"
+close_shared
+rm -f "${LINKS}/loglink"
+# Without a working lsof nothing is replaced.
+for lsof in "${WORK}/missing" /usr/bin/true /usr/bin/false; do
+  chmod 664 "${WORK}/external/log"
+  ln -f "${WORK}/external/log" "${LINKS}/log"
+  got="$(
+    eval "$(declare -f prefix_check_unused | sed "s#/usr/sbin/lsof#${lsof}#")"
+    prefix_repair "$(id -gn)" 2>&1
+  )"
+  check "1 2 yes" "$? $(stat -f %l "${LINKS}/log") $([[ "${got}" == *"could not check"* ]] && echo yes || echo "${got}")" "no replacement if lsof does not work: ${lsof##*/}"
+done
+rm -f "${LINKS}/log"
+# More names than fit in one command line, with the open one last.
+got="$(
+  i=0
+  echo data >"${WORK}/external/many"
+  /usr/bin/perl -e 'my ($d, $f, $n) = @ARGV; mkdir $d; for (1..$n) { link($f, sprintf("%s/%s%05d", $d, "x" x 200, $_)) or die }' "${LINKS}/many" "${WORK}/external/many" 6000
+  find "${LINKS}/many" -type f -print0 >"${WORK}/many-names"
+  open_shared '>>' "${WORK}/external/many"
+  prefix_check_unused <"${WORK}/many-names" 2>&1
+  echo "rc $?"
+  close_shared
+  rm -rf "${LINKS}/many"
+)"
+check "yes" "$([[ "${got}" == *"is open for writing by perl"*"rc 1" ]] && echo yes || echo "${got}")" "thousands of names are checked"
+
+# Someone else's private or set-ID file must not become the prefix owner's.
+foreign_link() (
+  HOMEBREW_PREFIX_PATH="${WORK}/protected-prefix"
+  BREWAU_USER=_nobody_service
+  find() {
+    local arg args=()
+    for arg in "$@"; do [[ "${arg}" != _nobody_service ]] || arg=daemon; args+=("${arg}"); done
+    /usr/bin/find "${args[@]}"
+  }
+  prefix_unlink_shared "$1"
+)
+for foreign_mode in 600 4755; do
+  chmod "${foreign_mode}" "${WORK}/external/marker"
+  ln -f "${WORK}/external/marker" "${WORK}/protected-prefix/shared"
+  got="$(foreign_link 1 2>&1)"
+  check "1 2 yes" "$? $(stat -f %l "${WORK}/external/marker") $([[ "${got}" == *"${WORK}/protected-prefix/shared"* ]] && echo yes || echo "${got}")" \
+    "another account's hard-linked file with mode ${foreign_mode} is refused, not copied"
+done
+got="$(foreign_link "$(id -u)" 2>&1)"
+check "0 1 104755" "$? $(stat -f '%l %p' "${WORK}/protected-prefix/shared")" "the original owner's own file is copied with its mode"
 
 # --- uninstall validates the original owner before making any changes -----
 got="$( (
@@ -458,7 +971,7 @@ output="$( (
   brewau_self_update_running() { [[ -e "${WORK}/updater-running" ]]; }
   sleep() { echo "waiting outside the installer"; rm -f "${WORK}/updater-running"; }
   with_setup_lock() {
-    [[ "${SETUP_LOCK}" == "${BREWAU_STATE_DIR}/operation.lock" && "${SETUP_LOCK_OWNER}" == "$(id -u)" && "$1" == 10 ]] || return 1
+    [[ "${SETUP_LOCK}" == "${BREWAU_STATE_DIR}/operation.lock" && "${SETUP_LOCK_OWNER}" == "$(id -u)" && "$1" == 1800 ]] || return 1
     [[ ! -e "${WORK}/updater-running" ]] || return 1
     echo "setup locked after updater completed"
   }
@@ -480,7 +993,7 @@ sed -e "s#/opt/brewau/libexec/brewau-setup#${WORK}/postinstall-worker#" \
     "${HERE}/../scripts/postinstall" >"${WORK}/postinstall"
 output="$(/bin/bash "${WORK}/postinstall" 2>&1)"
 check 1 "$?" "a hung package child is bounded"
-check yes "$([[ "${output}" == *"starting package setup"*"package setup timed out"* ]] && echo yes)" \
+check yes "$([[ "${output}" == *"starting package setup"*"package setup timed out"*"puts back"* ]] && echo yes)" \
   "postinstall logs its start and reports the deadline"
 
 # The shared install path publishes completion only after setup succeeds.
@@ -509,6 +1022,35 @@ printf '0.6.0\n' >"${WORK}/completion-root/share/VERSION.complete"
 output="$(install_fixture failed 2>&1)"
 check 1 "$?" "setup fails when launchd setup fails"
 check 0.6.0 "$(cat "${WORK}/completion-root/share/VERSION.complete")" "failed setup retains the previous completion marker"
+# A first install that dies while it checks the apps stays a first install.
+first_install_fixture() (
+  set -e
+  BREWAU_ROOT="${WORK}/first-root"
+  BREWAU_LIBEXEC="${BREWAU_ROOT}/libexec"
+  INSTALLED_MARKER="${BREWAU_ROOT}/installed"
+  ORIGINAL_OWNER_FILE="${BREWAU_ROOT}/original-owner"
+  UNINSTALL_PROGRESS="${BREWAU_ROOT}/uninstall-progress"
+  BREWAU_SUDOERS="${BREWAU_ROOT}/sudoers"
+  HOMEBREW_BIN=/usr/bin/true
+  BREWAU_NO_DEFER=1
+  for setup_step in ensure_service_account ensure_users_group ensure_dirs ensure_config brewau_load_config \
+    add_own_tap_once check_repos write_system_files write_brew_env sync_tap_trust allow_user restore_staged_apps \
+    setup_users_shells write_launchdaemon dscacheutil restart_brewau_app; do
+    eval "${setup_step}() { :; }"
+  done
+  take_over_prefix() { echo owner >"${ORIGINAL_OWNER_FILE}"; }
+  write_sudoers() { touch "${BREWAU_SUDOERS}"; }
+  protect_cask_apps() { echo "baseline ${BREWAU_APPS_BASELINE}"; [[ "${apps_outcome}" == success ]]; }
+  local apps_outcome="$1"
+  cmd_install owner
+)
+mkdir -p "${WORK}/first-root/share" "${WORK}/first-root/libexec"
+ln -s /usr/bin/true "${WORK}/first-root/libexec/brewau-agent"
+printf '1.0\n' >"${WORK}/first-root/share/VERSION"
+check "baseline 1" "$(first_install_fixture failed 2>&1)" "a first install takes apps as they are"
+check "baseline 1 yes" "$(first_install_fixture success 2>&1 | grep baseline) $([[ -e "${WORK}/first-root/sudoers" ]] && echo yes)" \
+  "a retry after it failed there still does, and then grants access"
+check "baseline 0" "$(first_install_fixture success 2>&1 | grep baseline)" "a finished install is a repair from then on"
 output="$(install_fixture success 2>&1)"
 check 0 "$?" "successful setup finishes"
 check 0.6.1 "$(cat "${WORK}/completion-root/share/VERSION.complete")" "successful setup publishes the running package version"

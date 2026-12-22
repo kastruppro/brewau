@@ -969,24 +969,44 @@ brewau_app_trusted() {
 # than to its path, fails instead of moving into (or through) whatever was put
 # there meanwhile, by an admin or by another brewau run. Runs as root.
 brewau_lock_app() {
-  local app="$1" dir="${1%/*}" name="${1##*/}" tmp
-  [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}" != *..* && -d "${app}" && ! -L "${app}" ]] || return 1
+  local app="$1" tmp result=0
+  [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}/" != */../* && -d "${app}" && ! -L "${app}" ]] || return 1
   tmp="$(mktemp -d "${BREWAU_STAGING_DIR}/app-copy.XXXXXX")" || return 1
   # With uchg (which its owner may set), not even root can move it.
   /usr/bin/chflags -h nouchg,nouappnd "${app}" 2>/dev/null
-  if mkdir "${tmp}/old" "${tmp}/new" && mv -h "${app}" "${tmp}/old/"; then
-    if [[ -d "${tmp}/old/${name}" && ! -L "${tmp}/old/${name}" ]] && brewau_lock_tree "${tmp}/old/${name}" &&
-      ditto "${tmp}/old/${name}" "${tmp}/new/${name}" && mv -h "${tmp}/new/${name}" "${dir}/"; then
-      rm -rf "${tmp}"
-      return 0
-    fi
-    if ! mv -h "${tmp}/old/${name}" "${dir}/"; then
-      echo "brewau: WARNING: could not put ${app} back; it is in ${tmp}/old" >&2
-      return 1
-    fi
+  if mkdir "${tmp}/old" "${tmp}/new" && printf '%s' "${app}" >"${tmp}/app" && mv -h "${app}" "${tmp}/old/"; then
+    brewau_finish_lock_app "${tmp}" "${app}" || result=1
+  else
+    result=1
   fi
-  rm -rf "${tmp}"
+  brewau_drop_staging "${tmp}" || result=1
+  return "${result}"
+}
+
+# The rest of brewau_lock_app, once app $2 is in staging directory $1; also
+# finishes a run that was killed (see restore_apps in brewau-setup). At every
+# step the whole app is in its place or in old/. What is in staging:
+#   app     the app's path
+#   old/    the original
+#   new/    the fresh copy; complete once "copied" exists
+#   done/   what old/ is called once the copy is in the app's place
+brewau_finish_lock_app() {
+  local tmp="$1" app="$2" dir="${2%/*}" name="${2##*/}"
+  if [[ -d "${tmp}/old/${name}" && ! -L "${tmp}/old/${name}" ]] && brewau_lock_tree "${tmp}/old/${name}" &&
+    ditto "${tmp}/old/${name}" "${tmp}/new/${name}" && touch "${tmp}/copied" && mv -h "${tmp}/new/${name}" "${dir}/" &&
+    [[ -d "${app}" && ! -L "${app}" ]] && mv "${tmp}/old" "${tmp}/done"; then
+    return 0
+  fi
+  mv -h "${tmp}/old/${name}" "${dir}/" ||
+    echo "brewau: WARNING: could not put ${app} back; it is in ${tmp}/old" >&2
   return 1
+}
+
+# Deletes staging directory $1, unless an original is still in its old/.
+brewau_drop_staging() {
+  [[ ! -e "$1/old" && ! -L "$1/old" ]] || rmdir "$1/old" 2>/dev/null || return 1
+  # The slow part first: until it is gone, app and done/ tell a restore to check the app's signature.
+  rm -rf "$1/done/"*.app && rm -f "$1/app" && rm -rf "$1"
 }
 
 # Gives everything under directory $1 that root does not own to BREWAU_USER
@@ -1026,9 +1046,7 @@ brewau_lock_tree() {
 
   # Files, outside directories that are still unlocked.
   brewau_locked_files "${root}" -links +1 ! -user root ! -user "${BREWAU_USER}" -print0 |
-    while IFS= read -r -d '' f; do
-      brewau_unlink_copy "${f}" || { echo "brewau: could not replace hard-linked file ${f}" >&2; exit 1; }
-    done || return 1
+    brewau_unlink_copies || return 1
   brewau_locked_files "${root}" -links 1 ! -user root ! -user "${BREWAU_USER}" \
     \( -flags +uchg -o -flags +uappnd \) -exec /usr/bin/chflags -h nouchg,nouappnd {} + || return 1
   brewau_locked_files "${root}" -links 1 ! -user root ! -user "${BREWAU_USER}" -exec /usr/sbin/chown -h "${BREWAU_USER}:admin" {} + || return 1
@@ -1054,18 +1072,49 @@ brewau_locked_files() {
     -o ! -type d "$@"
 }
 
-# Replaces hard-linked file $1, in a locked directory, by a copy of its own,
-# so taking it over cannot change the same file elsewhere. Leaves a file with
-# user flags alone: clearing them would change the other file too.
-brewau_unlink_copy() {
-  local file="$1" tmp
-  (($(stat -f %f "${file}" 2>/dev/null || echo 6) & 6)) && return 1
-  tmp="$(mktemp "${file%/*}/.brewau-copy.XXXXXX")" || return 1
-  if /bin/cp -p "${file}" "${tmp}" && /bin/mv -f "${tmp}" "${file}"; then
-    return 0
-  fi
-  /bin/rm -f "${tmp}"
-  return 1
+# Replaces every hard-linked file or symlink named on stdin (NUL-separated, in
+# locked directories) by a copy of its own, so taking it over cannot change the
+# same file elsewhere. Names whose other links are gone by then are left as they
+# are. Stops at one it cannot replace, such as a file with user flags: clearing
+# them would change the other file too. Copies are made in the staging directory,
+# so an interrupted run leaves no extra file in a signed app or a keg; on another
+# volume, where rename cannot move them, beside the file. One process for the
+# whole list, because a package install has limited time.
+brewau_unlink_copies() {
+  # shellcheck disable=SC2016
+  /usr/bin/env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    use Fcntl qw(:mode);
+    use File::Temp qw(tempdir);
+    my $staging = $ARGV[0];
+    my $device = (stat($staging))[0];
+    my (%stage, $failed);
+    local $/ = "\0";
+    while (my $file = <STDIN>) {
+      chomp $file;
+      my @st = lstat($file) or next;
+      next if $st[3] == 1;
+      my $error = "not a regular file or symlink";
+      if (S_ISREG($st[2]) || S_ISLNK($st[2])) {
+        my $dir = $staging;
+        ($dir) = $file =~ m{\A(.*)/}s unless defined($device) && $device == $st[0];
+        my $copy = ($stage{$dir} ||= tempdir("unlink-copy.XXXXXX", DIR => $dir)) . "/copy";
+        # -P: a symlink is copied itself, never what it points at.
+        $error = system("/bin/cp", "-RPp", $file, $copy) ? "copy failed" : rename($copy, $file) ? "" : "$!";
+        if ($error && lstat($copy)) {
+          system("/usr/bin/chflags", "-h", "nouchg,nouappnd", $copy);
+          unlink($copy);
+        }
+      }
+      next unless $error;
+      print STDERR "brewau: could not replace hard-linked file $file: $error\n";
+      $failed = 1;
+      last;
+    }
+    rmdir($_) for values %stage;
+    exit($failed ? 1 : 0);
+  ' -- "${BREWAU_STAGING_DIR}"
 }
 
 # Locks one directory whose parent is already locked. Clears the user flags
