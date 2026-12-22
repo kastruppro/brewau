@@ -300,24 +300,76 @@ cask_command() {
   return 0
 }
 
+# Prints the current and old names of the cask Homebrew finds for package name
+# $1, or nothing if it is only a formula ($2 = 1: formulae do not count). Fails
+# if it is neither, or if that is uncertain. A name that is both counts as the
+# cask. `brew info` reads an app's Info.plist but runs nothing from the app.
+package_names() {
+  local json token errors rc=0
+  json="$(mktemp "${BREWAU_TMP}/cask.XXXXXX")" || return 1
+  if errors="$( (brewau_exec_brew info --json=v2 --cask "$1") 2>&1 >"${json}")"; then
+    token="$(plutil -extract casks.0.token raw -o - "${json}" 2>/dev/null)" && [[ -n "${token}" ]] &&
+      brewau_cask_names "${json}" "${token}" || rc=1
+  elif [[ "$2" == 0 && "${errors}" == *"Cask '"*"' is unavailable"* ]]; then
+    (brewau_exec_brew info --json=v2 --formula "$1") >/dev/null 2>&1 || rc=1
+  else
+    # Another error does not prove that there is no such cask.
+    rc=1
+  fi
+  rm -f "${json}"
+  return "${rc}"
+}
+
 # Locks the cask apps before a command that can run code from them, and fails
 # (setting DENY_REASON) if an app it may touch is still unprotected: anyone
 # could have changed that code. $@ are the arguments after the subcommand;
-# without package names, every cask counts.
+# without package names, every cask counts. Homebrew lower-cases names and
+# accepts a cask's old ones, so both are matched here too. It also follows
+# renames that no installed cask lists, so names that do not match are looked
+# up, which takes time but only happens while an app is unprotected.
 cask_apps_protected() {
-  local unprotected rc=0 arg names=0
+  local unprotected rc=0 arg name names=0 cask_only=0 known advice tap_advice
+  # With --formula these commands cannot touch a cask, so they are not checked.
+  advice="; if you mean a formula, add --formula"
   unprotected="$(brewau_protect_installed_apps /usr/bin/sudo -n)" || rc=$?
   case "${rc}" in
     0) return 0 ;;
     2) deny "the installed casks could not be listed to check their apps"; return ;;
   esac
+  [[ -n "${unprotected}" ]] || { deny "the apps of the installed casks could not be checked"; return; }
+  for arg in "$@"; do
+    case "${arg}" in --cask | --casks) cask_only=1 advice="" ;; esac
+  done
   for arg in "$@"; do
     [[ "${arg}" == -* ]] && continue
     names=1
-    brewau_in_words "${arg##*/}" "${unprotected}" &&
-      { deny "the app of ${arg##*/} could not be protected or verified, so its code cannot be trusted"; return; }
+    name="$(brewau_lower "${arg##*/}")"
+    brewau_in_words "${name}" "${unprotected}" &&
+      { deny "the app of ${name} could not be protected or verified, so its code cannot be trusted${advice}"; return; }
   done
-  [[ ${names} -eq 0 ]] || return 0
+  if [[ ${names} -eq 1 ]]; then
+    # An update after the lookup could change what a name stands for, so the
+    # command itself does not start one either.
+    BREWAU_PASSTHROUGH_ENV+=" HOMEBREW_NO_AUTO_UPDATE=1"
+    for arg in "$@"; do
+      [[ "${arg}" == -* ]] && continue
+      if ! known="$(package_names "${arg}" "${cask_only}")"; then
+        tap_advice=""
+        [[ "${arg}" == */*/* && "$(brewau_lower "${arg}")" != homebrew/* ]] &&
+          tap_advice="; if its tap is new here, first run: brew tap ${arg%/*}"
+        [[ -z "${advice}${tap_advice}" ]] || tap_advice+="; otherwise"
+        deny "'${arg}' could not be looked up, and the app of another cask is not protected${advice}${tap_advice:-;} check the name, or run: brew update"
+        return
+      fi
+      for name in ${known}; do
+        brewau_in_words "${name}" "${unprotected}" &&
+          { deny "the app of ${known%% *} could not be protected or verified, so its code cannot be trusted${advice}"; return; }
+      done
+    done
+    return 0
+  fi
+  # The first word of each line is the cask's current name.
+  unprotected="$(cut -d ' ' -f 1 <<<"${unprotected}")"
   deny "the apps of ${unprotected//$'\n'/ } could not be protected or verified, so their code cannot be trusted"
 }
 
@@ -457,7 +509,7 @@ main() {
   # Updates can migrate casks, including refreshes before an install or outdated.
   if [[ $# -gt 0 ]] && {
     cask_command "${CASK_UNINSTALL_COMMANDS} migrate" "${command[@]}" ||
-      brewau_in_words "${command[0]}" "install upgrade outdated update" ||
+      brewau_in_words "${command[0]}" "install upgrade outdated update update-reset" ||
       [[ "${command[0]}" == tap && ${#command[@]} -gt 1 ]]
   }; then
     # Source only this installed policy. Its worker still validates the original argv.

@@ -66,18 +66,34 @@ the unified log. To find them, run:
   - brew runs with `env -i` plus a fixed environment and a private temp directory, so `HOMEBREW_*`
     variables cannot be injected. `/etc/homebrew/brew.env` (with
     `HOMEBREW_SYSTEM_ENV_TAKES_PRIORITY`) keeps prefix or user `brew.env` files from overriding
-    the enforced settings.
+    the enforced settings. `HOMEBREW_FORBIDDEN_FORMULAE` and `HOMEBREW_FORBIDDEN_CASKS` lines you
+    put in that file yourself are added to brewau's lists; run `sudo brewau reload` after a change;
+  - fonts from casks go to `/Library/Fonts`, for every user, because `~/Library/Fonts` would be
+    `_brewau`'s. `HOMEBREW_CASK_OPTS` in `/etc/homebrew/brew.env` is added to that and wins where
+    both set the same directory (run `sudo brewau reload` after a change). Set in the prefix's or
+    `_brewau`'s own `brew.env` it replaces brewau's option, so repeat `--fontdir=/Library/Fonts`
+    there. Do not set `--appdir` outside `/Applications`; see below.
 - Apps installed by casks are owned by `_brewau`, without group/world write or ACLs, because cask
   upgrade/uninstall steps can run code from inside the app (e.g. `uninstall script:`). They are
   locked right after every `install`, `reinstall` and `upgrade`, and again before any command
   that can run their code (`uninstall`, `upgrade`, `reinstall`, and `install`, which upgrades an
   outdated cask) and on every nightly run, in case an updater replaced them. If an app cannot be
   locked, brew refuses those commands for its cask and the nightly job skips it (`brewau doctor`
-  reports it). Locking runs as root over files users may still be changing, so it moves the app
+  reports it). Until that is solved, brew looks up every other name given to those commands, since
+  it may be an older name of that cask, refuses a name it does not find, and does not update
+  itself first. Locking runs as root over files users may still be changing, so it moves the app
   into a directory only root can change first, works top-down, never follows a symlink, and
   replaces hard-linked files by copies rather than change the file they share. An app path that
-  is a symlink is refused. `--adopt` is refused: it would register an app you own, and can keep
-  changing, as a cask.
+  is a symlink is refused. An app outside `/Applications` (a cask installed with `--appdir` before
+  brewau, for example in `~/Applications`) cannot be protected, since whoever owns that folder can
+  replace the app at any time: root leaves it alone, brew refuses to upgrade, reinstall or
+  uninstall its cask, and the nightly job skips that cask, upgrades the rest and reports the run
+  as `protect-failed`. Reinstalling would put it back in the same folder. To move it, an
+  administrator removes any `--appdir` from `HOMEBREW_CASK_OPTS` in `brew.env` and runs
+  `sudo brewau reload` (brewau's own block in `/etc/homebrew/brew.env` repeats those options until
+  then), deletes the app, runs `sudo rm -rf /opt/homebrew/Caskroom/<cask>` (Homebrew's record of the
+  cask; no code from the app runs) and then `brew install --cask <cask>`. `--adopt` is refused: it
+  would register an app you own, and can keep changing, as a cask.
 - Locking stops changes; it cannot undo one. So brewau records who signed each app (its Team ID,
   from a certificate Apple issued) when it puts the app in place. When it finds an app that
   someone else could have changed, it locks it, replaces it by a fresh copy (so that files they
@@ -89,7 +105,10 @@ the unified log. To find them, run:
 - At install, brewau checks Homebrew's repository and taps for local changes, commits that are
   not upstream, hooks, and any repository git config beyond the plain settings git and Homebrew
   write (code the previous owner could have left for `_brewau` to run); `brewau doctor` keeps
-  checking the config and hooks.
+  checking the config and hooks. Both also warn when an official or allowed tap is not fetched
+  from its default address, `https://github.com/<user>/homebrew-<repo>`: `ALLOWED_TAPS` trusts a
+  name, and an existing tap with that name can point to another server. If you did not set that
+  up, remove the tap with `brew untap` and tap it again.
 - Every invocation is logged with the calling user to `/opt/brewau/var/log/audit.log`.
 
 Residual risk, shared with Workbrew:
@@ -221,7 +240,7 @@ users' and running services are named: move their data before the next `brew ser
 | Key | Default | Meaning |
 |---|---|---|
 | `ALLOWED_TAPS` | existing taps | extra taps users may install from; brewau also `brew trust`s them (Homebrew 7+) |
-| `FORBIDDEN_FORMULAE`, `FORBIDDEN_CASKS` | empty | never installable |
+| `FORBIDDEN_FORMULAE`, `FORBIDDEN_CASKS` | empty | never installable; capitals and a `homebrew/core/` or `homebrew/cask/` prefix do not matter, but `config remove` needs the entry as it is written |
 | `EXTRA_ALLOWED_OPTIONS` | empty | brew options (`--flag`, not subcommands) to allow beyond the built-in list |
 | `AUTO_UPGRADE` | `1` | enable the nightly job; with `0`, `brewau run` still starts one by hand |
 | `CLEANUP_PRUNE_DAYS` | `1` | remove cached downloads older than this many days; accepts `all` |

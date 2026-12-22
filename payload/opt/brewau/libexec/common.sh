@@ -32,6 +32,8 @@ HOMEBREW_PREFIX_PATH="/opt/homebrew"
 # Where casks put apps. Overridden only by tests.
 BREWAU_APPDIR="${BREWAU_APPDIR:-/Applications}"
 HOMEBREW_BIN="${HOMEBREW_PREFIX_PATH}/bin/brew"
+# Homebrew's default is ~/Library/Fonts, which here is BREWAU_USER's.
+BREWAU_CASK_OPTS="--fontdir=/Library/Fonts"
 
 # Taps that are always trusted. Everything else must be listed in
 # ALLOWED_TAPS in brewau.conf.
@@ -176,10 +178,34 @@ brewau_config_write() {
   [[ "${value}" == *,* ]] && brewau_die "separate the entries of ${key} with spaces, not commas"
   # No quotes or newlines: nothing that could start another line.
   [[ "${value}" =~ ^[A-Za-z0-9@/._+=\ -]*$ ]] || brewau_die "invalid value for ${key}: ${value}"
+  case "${key}" in FORBIDDEN_FORMULAE | FORBIDDEN_CASKS) brewau_forbidden_notes "$@" ;; esac
   brewau_rewrite_file "${file}" awk -v key="${key}" -v line="${key}=\"${value}\"" '
     $0 ~ "^[[:space:]]*" key "=" { if (!done) print line; done = 1; next }
     { print }
     END { if (!done) print line }' || brewau_die "could not write ${key}"
+}
+
+# Says so when setting forbidden list $2 in brewau.conf copy $1 to $3 leaves a
+# ban in force that its caller may think is gone: another entry, or a line in
+# brew.env, still covers an entry that was removed.
+brewau_forbidden_notes() {
+  local file="$1" key="$2" value="$3" old word name entry admin
+  old="$(brewau_load_config "${file}" 2>/dev/null && printf '%s' "${!key}")" || return 0
+  admin="$(brewau_brew_env_admin "HOMEBREW_${key}")"
+  for word in ${old}; do
+    brewau_in_words "${word}" "${value}" && continue
+    # Homebrew also compares the name without its tap.
+    for name in $(brewau_forbidden_names "${word} ${word##*/}"); do
+      for entry in ${value}; do
+        brewau_in_words "${name}" "$(brewau_forbidden_names "${entry}")" || continue
+        echo "brewau: WARNING: ${word} is still forbidden, by ${entry}" >&2
+        continue 3
+      done
+      brewau_in_words "${name}" "${admin}" || continue
+      echo "brewau: WARNING: ${word} is still forbidden, by ${name} in ${BREWAU_BREW_ENV}" >&2
+      continue 2
+    done
+  done
 }
 
 brewau_daemon_loaded() {
@@ -223,6 +249,21 @@ brewau_load_config() {
   done <"${file}"
   ALLOWED_TAPS="$(brewau_lower "${ALLOWED_TAPS}")"
   brewau_check_config "${file}"
+}
+
+# Prints the package names in $1, each followed by the name Homebrew compares
+# with if that differs: lower case, and without an official tap's prefix. The
+# spelling given stays, since a tap may have a formula with capitals.
+brewau_forbidden_names() {
+  local word name out=""
+  for word in $1; do
+    name="$(brewau_lower "${word}")"
+    name="${name#homebrew/core/}"
+    name="${name#homebrew/cask/}"
+    out="${out} ${word}"
+    [[ "${name}" == "${word}" ]] || out="${out} ${name}"
+  done
+  echo "${out# }"
 }
 
 # Normalises the boolean setting named $1 to 0 or 1; $2 is its default.
@@ -427,6 +468,26 @@ brewau_forbidden_taps() {
   echo "${out}"
 }
 
+# Names official and allowed taps whose code comes from elsewhere than their
+# default GitHub address. Only a warning: an administrator may have set up such
+# a tap on purpose, but its name alone does not show it. Checks every address,
+# as git fetches from the first one, and leaves out any credentials in it.
+brewau_tap_remote_warnings() {
+  local dir tap default remote plain
+  for dir in "${HOMEBREW_PREFIX_PATH}"/Library/Taps/*/homebrew-*; do
+    tap="${dir#"${HOMEBREW_PREFIX_PATH}/Library/Taps/"}"
+    default="https://github.com/${tap}"
+    tap="${tap/\/homebrew-//}"
+    brewau_tap_allowed "${tap}" || continue
+    while IFS= read -r remote; do
+      plain="${remote%/}"
+      [[ "$(brewau_lower "${plain%.git}")" == "$(brewau_lower "${default}")" ]] && continue
+      printf 'tap %s comes from %q, not %s\n' "${tap}" "$(sed 's#//[^/]*@#//#' <<<"${remote}")" "${default}"
+    done < <(git config --file "${dir}/.git/config" --get-all remote.origin.url 2>/dev/null)
+  done
+  return 0
+}
+
 # Computes the forbidden taps once for the rest of this process, for jobs that
 # run brew many times. Taps do not change while such a job runs.
 brewau_cache_forbidden_taps() {
@@ -434,9 +495,15 @@ brewau_cache_forbidden_taps() {
   BREWAU_FORBIDDEN_TAPS_CACHED=1
 }
 
+# True if $1 is an app where brewau protects apps: root changes nothing else.
+# Only a ".." component leads elsewhere; a name may contain one ("0 A.D..app").
+brewau_app_in_appdir() {
+  [[ "$1" == "${BREWAU_APPDIR}"/*.app && "$1/" != */../* ]]
+}
+
 # Prints "token<TAB>path" for every installed app artifact in the output of
 # `brew info --json=v2 --installed --cask`, read from the file $1.
-brewau_cask_app_targets() {
+brewau_all_cask_app_targets() {
   local json="$1" casks artifacts i j token target
   casks="$(plutil -extract casks raw -o - "${json}" 2>/dev/null)" || return 0
   [[ "${casks}" =~ ^[0-9]+$ ]] || return 0
@@ -447,18 +514,54 @@ brewau_cask_app_targets() {
     for ((j = 0; j < artifacts; j++)); do
       plutil -extract "casks.${i}.artifacts.${j}.app" raw -o - "${json}" >/dev/null 2>&1 || continue
       target="$(plutil -extract "casks.${i}.artifacts.${j}.target" raw -o - "${json}" 2>/dev/null)" || continue
-      [[ "${target}" == "${BREWAU_APPDIR}"/*.app && "${target}" != *..* ]] || continue
       printf '%s\t%s\n' "${token}" "${target}"
     done
   done
 }
 
-# Symlinks too: brew would run the cask's steps from wherever one points.
+# Only the targets in BREWAU_APPDIR.
+brewau_cask_app_targets() {
+  local token target
+  while IFS=$'\t' read -r token target; do
+    brewau_app_in_appdir "${target}" && printf '%s\t%s\n' "${token}" "${target}"
+  done < <(brewau_all_cask_app_targets "$1")
+  return 0
+}
+
+# Prints the apps in BREWAU_APPDIR that exist. Symlinks too: brew would run the
+# cask's steps from wherever one points. Also prints apps elsewhere (a cask
+# installed with --appdir), which brewau_protect_apps refuses and nothing may
+# change as root, even when they are missing: whoever owns that directory can
+# put one there right after the check. Only BREWAU_USER can change its own
+# home, where a cask with a target in ~ puts its app.
 brewau_cask_apps() {
   local token target
   while IFS=$'\t' read -r token target; do
-    [[ -d "${target}" || -L "${target}" ]] && printf '%s\t%s\n' "${token}" "${target}"
-  done < <(brewau_cask_app_targets "$1")
+    if brewau_app_in_appdir "${target}"; then
+      [[ -d "${target}" || -L "${target}" ]] || continue
+    elif [[ "${target}" == "${BREWAU_HOME}"/* && "${target}/" != */../* ]]; then
+      continue
+    fi
+    printf '%s\t%s\n' "${token}" "${target}"
+  done < <(brewau_all_cask_app_targets "$1")
+}
+
+# Prints each cask in $2 (tokens, one per line) once, followed on its line by
+# the names it had before, which Homebrew still accepts. $1 is the JSON file.
+brewau_cask_names() {
+  local json="$1" token casks i j name line
+  casks="$(plutil -extract casks raw -expect array -o - "${json}" 2>/dev/null)" || casks=0
+  sort -u <<<"$2" | while IFS= read -r token; do
+    line="${token}"
+    for ((i = 0; i < casks; i++)); do
+      [[ "$(plutil -extract "casks.${i}.token" raw -o - "${json}" 2>/dev/null)" == "${token}" ]] || continue
+      for ((j = 0; ; j++)); do
+        name="$(plutil -extract "casks.${i}.old_tokens.${j}" raw -o - "${json}" 2>/dev/null)" || break
+        line="${line} ${name##*/}"
+      done
+    done
+    printf '%s\n' "${line}"
+  done
 }
 
 # Accept only diagnostics fully explained by EPERM at the operation's app target.
@@ -502,9 +605,24 @@ brewau_protection_failure() {
   printf '\n'
 }
 
-# Prints the installed path of every app artifact (see brewau_cask_apps).
+# Prints the path of every installed app in BREWAU_APPDIR (see brewau_cask_apps).
 brewau_cask_app_paths() {
-  brewau_cask_apps "$1" | cut -f 2-
+  local token app
+  while IFS=$'\t' read -r token app; do
+    brewau_app_in_appdir "${app}" && printf '%s\n' "${app}"
+  done < <(brewau_cask_apps "$1")
+  return 0
+}
+
+# Explains how to get cask $1, whose app $2 is outside BREWAU_APPDIR, managed
+# again. brew remembers the cask's --appdir, so reinstalling it would put the
+# app back. Dropping brew's record of the cask runs no code from the app.
+brewau_outside_app_guidance() {
+  local record token
+  printf -v record '%q' "${HOMEBREW_PREFIX_PATH}/Caskroom/$1"
+  printf -v token '%q' "$1"
+  printf 'brewau: WARNING: the app of %s is outside %s, where others can change it: %q\n' "$1" "${BREWAU_APPDIR}" "$2"
+  echo "brewau: an administrator can move the cask: remove any --appdir from HOMEBREW_CASK_OPTS in brew.env and run: sudo brewau reload, then delete that app, run: sudo rm -rf ${record}, then: brew install --cask ${token}"
 }
 
 # Makes cask-installed apps unwritable by users and removes old pins. Cask
@@ -527,6 +645,12 @@ brewau_protect_apps() {
   while IFS=$'\t' read -r token app; do
     if [[ -n "${only_token}" && ( "${token}" != "${only_token}" || "${app}" != "${only_app}" ) ]]; then continue; fi
     matched=1
+    if ! brewau_app_in_appdir "${app}"; then
+      brewau_outside_app_guidance "${token}" "${app}" >&2
+      brewau_protection_failure "${token}" protect-failed "${report}"
+      result=1
+      continue
+    fi
     if brewau_app_untrusted "${app}"; then
       echo "brewau: WARNING: ${app} is marked untrusted; an administrator must check it, then run: sudo brewau trust-app '${app}'" >&2
       brewau_protection_failure "${token}" protect-failed "${report}"
@@ -606,7 +730,7 @@ brewau_protect_apps() {
 # Only direct app bundles in /Applications are eligible for the privileged retry.
 pending_app_path() {
   [[ "$1" == "${BREWAU_APPDIR}"/*.app && "${1%/*}" == "${BREWAU_APPDIR}" &&
-     "$1" != *..* && "$1" != *[[:cntrl:]]* ]]
+     "$1/" != */../* && "$1" != *[[:cntrl:]]* ]]
 }
 
 pending_count() {
@@ -675,8 +799,8 @@ brewau_queue_unpins() {
 # Protects every installed cask app (see brewau_protect_apps) and records the
 # signatures of those that are protected. Runs as BREWAU_USER; the arguments
 # are the command prefix that gives root. Prints the casks whose apps are
-# still unprotected or untrusted and returns 1, or returns 2 if the installed
-# casks could not be listed.
+# still unprotected or untrusted (see brewau_cask_names) and returns 1, or
+# returns 2 if the installed casks could not be listed.
 brewau_protect_installed_apps() {
   local json result=0 report skip="" detailed=0
   if [[ "${1:-}" == --report-reasons ]]; then detailed=1; skip="$2"; shift 2; fi
@@ -691,7 +815,7 @@ brewau_protect_installed_apps() {
         if [[ "${report}" == *$'\tunpin'* || "${report}" == *$'\tlock+unpin'* ]] && ! brewau_queue_unpins "${json}" "${report}"; then
           echo "brewau: WARNING: could not queue legacy app pin removal" >&2
         fi
-        cut -f 1 <<<"${report}"
+        brewau_cask_names "${json}" "$(cut -f 1 <<<"${report}")"
       fi
     fi
     brewau_record_apps "${json}"
@@ -741,6 +865,7 @@ brewau_unpin_app() {
 brewau_record_apps() {
   local token app
   while IFS=$'\t' read -r token app; do
+    brewau_app_in_appdir "${app}" || continue
     brewau_app_needs_protection "${app}" || brewau_record_app "${app}" || true
   done < <(brewau_cask_apps "$1")
   return 0
@@ -1149,7 +1274,7 @@ brewau_exec_brew_as_root() {
 
 _brewau_exec_brew() {
   local as="$1" timeout="$2" home="${BREWAU_HOME}" tmp="${BREWAU_TMP}" forbidden_taps="${BREWAU_FORBIDDEN_TAPS_CACHE}"
-  local sudo=() command=(exec)
+  local sudo=() command=(exec) forbidden_formulae forbidden_casks
   shift 2
   cd / || exit 1
   # sudo already never lowers the umask below 022; do not rely on its config.
@@ -1157,6 +1282,8 @@ _brewau_exec_brew() {
   if [[ "${BREWAU_FORBIDDEN_TAPS_CACHED}" != "1" ]]; then
     forbidden_taps="$(brewau_forbidden_taps)" || exit 1
   fi
+  forbidden_formulae="$(brewau_forbidden_names "${FORBIDDEN_FORMULAE}")" || exit 1
+  forbidden_casks="$(brewau_forbidden_names "${FORBIDDEN_CASKS}")" || exit 1
   if [[ "${as}" == "root" ]]; then
     home="/var/root"
     tmp="/private/tmp"
@@ -1179,9 +1306,10 @@ _brewau_exec_brew() {
     HOMEBREW_NO_ENV_HINTS=1 \
     HOMEBREW_NO_ASK=1 \
     HOMEBREW_NO_UPGRADE_QUIT_CASKS=1 \
+    HOMEBREW_CASK_OPTS="${BREWAU_CASK_OPTS}" \
     HOMEBREW_FORBID_PACKAGES_FROM_PATHS=1 \
-    HOMEBREW_FORBIDDEN_FORMULAE="${FORBIDDEN_FORMULAE}" \
-    HOMEBREW_FORBIDDEN_CASKS="${FORBIDDEN_CASKS}" \
+    HOMEBREW_FORBIDDEN_FORMULAE="${forbidden_formulae}" \
+    HOMEBREW_FORBIDDEN_CASKS="${forbidden_casks}" \
     HOMEBREW_FORBIDDEN_TAPS="${forbidden_taps}" \
     ${BREWAU_PASSTHROUGH_ENV} \
     "${HOMEBREW_BIN}" "$@"
@@ -1281,23 +1409,47 @@ brewau_release_service_keg() {
 }
 
 # The settings brewau enforces through /etc/homebrew/brew.env. Homebrew loads
-# that file over the environment the policy sets, so it is what applies.
+# that file over the environment the policy sets, so it is what applies. The
+# block comes last, so it repeats what an administrator set outside it: bans
+# add up, and their cask options win over brewau's. Without such options none
+# are enforced, because that would discard those in another brew.env.
 brewau_brew_env_block() {
+  local formulae casks options admin
+  admin="$(brewau_brew_env_admin HOMEBREW_FORBIDDEN_FORMULAE)"
+  formulae="$(brewau_forbidden_names "${FORBIDDEN_FORMULAE}")" || return 1
+  formulae="${formulae}${formulae:+${admin:+ }}${admin}"
+  admin="$(brewau_brew_env_admin HOMEBREW_FORBIDDEN_CASKS)"
+  casks="$(brewau_forbidden_names "${FORBIDDEN_CASKS}")" || return 1
+  casks="${casks}${casks:+${admin:+ }}${admin}"
+  options="$(brewau_brew_env_admin HOMEBREW_CASK_OPTS)"
   cat <<EOF
 ${BREWAU_BREW_ENV_BEGIN}
 HOMEBREW_SYSTEM_ENV_TAKES_PRIORITY=1
 HOMEBREW_FORBID_PACKAGES_FROM_PATHS=1
-HOMEBREW_FORBIDDEN_FORMULAE=${FORBIDDEN_FORMULAE}
-HOMEBREW_FORBIDDEN_CASKS=${FORBIDDEN_CASKS}
+HOMEBREW_FORBIDDEN_FORMULAE=${formulae}
+HOMEBREW_FORBIDDEN_CASKS=${casks}
 HOMEBREW_NO_ASK=1
-HOMEBREW_NO_UPGRADE_QUIT_CASKS=1
+HOMEBREW_NO_UPGRADE_QUIT_CASKS=1${options:+
+HOMEBREW_CASK_OPTS=${BREWAU_CASK_OPTS} ${options}}
 ${BREWAU_BREW_ENV_END}
 EOF
+}
+
+# Prints the value of variable $1 in /etc/homebrew/brew.env outside the brewau
+# block, read as Homebrew does: indentation is ignored and the last line wins.
+# In the C locale, as awk stops at text that is not valid in a UTF-8 one.
+brewau_brew_env_admin() {
+  [[ -r "${BREWAU_BREW_ENV}" ]] || return 0
+  LC_ALL=C awk -v begin="${BREWAU_BREW_ENV_BEGIN}" -v end="${BREWAU_BREW_ENV_END}" -v key="$1=" '
+    $0 == begin { skip = 1; next } $0 == end { skip = 0; next } skip { next }
+    { gsub(/^[ \t]+|[ \t]+$/, "") }
+    index($0, key) == 1 { value = substr($0, length(key) + 1) }
+    END { print value }' "${BREWAU_BREW_ENV}"
 }
 
 # Prints the brewau block currently in /etc/homebrew/brew.env.
 brewau_brew_env_current() {
   [[ -r "${BREWAU_BREW_ENV}" ]] || return 0
-  awk -v begin="${BREWAU_BREW_ENV_BEGIN}" -v end="${BREWAU_BREW_ENV_END}" \
+  LC_ALL=C awk -v begin="${BREWAU_BREW_ENV_BEGIN}" -v end="${BREWAU_BREW_ENV_END}" \
     '$0 == begin { keep = 1 } keep { print } $0 == end { keep = 0 }' "${BREWAU_BREW_ENV}"
 }

@@ -8,7 +8,8 @@
 # brewau runs `brew trust` for it (Homebrew 7 and later).
 ALLOWED_TAPS=""
 
-# Packages nobody may install (passed to HOMEBREW_FORBIDDEN_*).
+# Packages nobody may install (passed to HOMEBREW_FORBIDDEN_*), in addition to
+# any HOMEBREW_FORBIDDEN_* lines in /etc/homebrew/brew.env.
 FORBIDDEN_FORMULAE=""
 FORBIDDEN_CASKS=""
 

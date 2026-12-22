@@ -257,13 +257,128 @@ protected() {
     echo "FAIL: with ${MOCK_UNPROTECTED:-no} unprotected, $* was ${got}, expected ${want}"
   fi
 }
+# Homebrew's answers to `brew info`. docker-edge was renamed twice, so
+# docker-desktop does not list it; "both" is a formula and a cask.
+brewau_exec_brew() {
+  local name="${4##*/}"
+  echo "$*${BREWAU_PASSTHROUGH_ENV:+ [${BREWAU_PASSTHROUGH_ENV# }]}" >>"${INFO_CALLS}"
+  name="$(brewau_lower "${name}")"
+  case "$3:${name}" in
+    --cask:docker-edge | --cask:docker | --cask:docker-desktop)
+      echo '{"formulae": [], "casks": [{"token": "docker-desktop", "old_tokens": ["docker"]}]}' ;;
+    --cask:firefox | --cask:both) echo "{\"formulae\": [], \"casks\": [{\"token\": \"${name}\", \"old_tokens\": []}]}" ;;
+    --cask:new-name) echo '{"formulae": [], "casks": [{"token": "new-name", "old_tokens": ["slack"]}]}' ;;
+    --cask:empty) echo '{"formulae": [], "casks": []}' ;;
+    --cask:flaky) echo "Error: Failed to download the API data" >&2; return 1 ;;
+    --cask:*) echo "Error: Cask '${name}' is unavailable: No Cask with this name exists." >&2; return 1 ;;
+    # In an allowed tap that has to be added before Homebrew can look it up.
+    --formula:thing) [[ -n "${TAPPED:-}" ]] || { echo "Error: No available formula" >&2; return 1; } ;;
+    --formula:wget | --formula:both | --formula:flaky) echo '{"formulae": [{}], "casks": []}' ;;
+    *) echo "Error: No available formula with the name \"${name}\"." >&2; return 1 ;;
+  esac
+}
+INFO_CALLS="$(mktemp)"
+BREWAU_TMP="$(mktemp -d)"
+trap 'rm -rf "${INFO_CALLS}" "${BREWAU_TMP}"' EXIT
+same() {
+  if [[ "$1" == "$2" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$3" "$1" "$2"
+  fi
+}
 MOCK_UNPROTECTED=""
 protected allow --cask firefox
+protected allow no-such-name
+same "" "$(cat "${INFO_CALLS}")" "no name is looked up while every app is protected"
 MOCK_UNPROTECTED="slack"
 protected allow --cask firefox
 protected deny --cask slack
 protected deny homebrew/cask/slack
 protected deny --greedy
+# Homebrew lower-cases names and accepts the names a cask had before.
+protected deny --cask Slack
+protected deny Homebrew/Cask/SLACK
+MOCK_UNPROTECTED=$'docker-desktop docker\nslack'
+protected deny --cask docker
+protected deny homebrew/cask/Docker
+protected deny docker-desktop
+protected deny slack
+protected allow --cask firefox
+protected deny
+if [[ "${DENY_REASON}" == "the apps of docker-desktop slack could not"* ]]; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: the refusal must name casks by their current names: ${DENY_REASON}"
+fi
+# Names that only Homebrew can connect to the cask (docker-edge became docker,
+# then docker-desktop) are looked up. What is not found is refused.
+MOCK_UNPROTECTED="docker-desktop docker"
+protected deny docker-edge
+same "the app of docker-desktop could not be protected or verified, so its code cannot be trusted; if you mean a formula, add --formula" "${DENY_REASON}" \
+  "the refusal names the cask the name stands for"
+protected deny --cask docker-edge
+same "the app of docker-desktop could not be protected or verified, so its code cannot be trusted" "${DENY_REASON}" \
+  "without the advice about formulae after --cask"
+# The advice in a refusal has to be true: following it gets the command through.
+protected deny docker
+same "the app of docker could not be protected or verified, so its code cannot be trusted; if you mean a formula, add --formula" "${DENY_REASON}" \
+  "a formula with the name of an unprotected cask"
+code_from_apps no install --formula docker
+protected deny docker --cask
+same "the app of docker could not be protected or verified, so its code cannot be trusted" "${DENY_REASON}" "wherever --cask is"
+protected deny gone
+same "'gone' could not be looked up, and the app of another cask is not protected; if you mean a formula, add --formula; otherwise check the name, or run: brew update" \
+  "${DENY_REASON}" "an installed formula that has left Homebrew"
+code_from_apps no uninstall --formula gone
+protected deny acme/tools/thing
+same "'acme/tools/thing' could not be looked up, and the app of another cask is not protected; if you mean a formula, add --formula; if its tap is new here, first run: brew tap acme/tools; otherwise check the name, or run: brew update" \
+  "${DENY_REASON}" "a formula in a tap that is not there yet"
+expect allow tap acme/tools
+code_from_apps no tap acme/tools
+code_from_apps no install --formula acme/tools/thing
+TAPPED=1
+protected allow acme/tools/thing
+TAPPED=""
+protected deny homebrew/core/gone
+same "0" "$(grep -c "brew tap" <<<"${DENY_REASON}")" "an official tap never needs adding"
+protected deny --cask gone
+same "'gone' could not be looked up, and the app of another cask is not protected; check the name, or run: brew update" "${DENY_REASON}" "a cask that is not found"
+protected deny homebrew/cask/Docker-Edge
+protected deny firefox docker-edge
+protected deny wget docker-edge
+protected allow wget
+protected allow homebrew/core/wget
+protected allow wget firefox
+protected deny --cask wget
+protected deny --casks wget
+protected deny no-such-name
+protected deny wget no-such-name
+protected deny empty
+# Not proof that there is no such cask, so the formula does not count.
+protected deny flaky
+MOCK_UNPROTECTED="both"
+protected deny both
+MOCK_UNPROTECTED="slack"
+protected allow both
+protected deny new-name
+: >"${INFO_CALLS}"
+BREWAU_PASSTHROUGH_ENV=""
+protected allow wget
+same $'info --json=v2 --cask wget [HOMEBREW_NO_AUTO_UPDATE=1]\ninfo --json=v2 --formula wget [HOMEBREW_NO_AUTO_UPDATE=1]' \
+  "$(cat "${INFO_CALLS}")" "a lookup does not update Homebrew"
+same " HOMEBREW_NO_AUTO_UPDATE=1" "${BREWAU_PASSTHROUGH_ENV}" "nor does the command after it, which could change what the name means"
+BREWAU_PASSTHROUGH_ENV=""
+same "" "$(ls "${BREWAU_TMP}")" "no temporary file is left"
+# A failure that names no cask is not a pass.
+if ! (brewau_protect_installed_apps() { return 1; }; cask_apps_protected --cask firefox); then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1))
+  echo "FAIL: a protection failure without a cask name must be refused"
+fi
 
 # Help and dry runs must reach Homebrew without running either protection pass.
 readonly_calls="$(
@@ -382,11 +497,13 @@ lock_paths="$(
   main install --formula wget
   main migrate --cask firefox
   main update
+  main update-reset
+  main -v update-reset -q
   main outdated
   main tap acme/tools
   main list
 )"
-if [[ "${lock_paths}" == $'locked -v reinstall --cask firefox\nlocked uninstall firefox\nlocked install --formula wget\nlocked migrate --cask firefox\nlocked update\nlocked outdated\nlocked tap acme/tools\ndirect list' ]]; then
+if [[ "${lock_paths}" == $'locked -v reinstall --cask firefox\nlocked uninstall firefox\nlocked install --formula wget\nlocked migrate --cask firefox\nlocked update\nlocked update-reset\nlocked -v update-reset -q\nlocked outdated\nlocked tap acme/tools\ndirect list' ]]; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1))

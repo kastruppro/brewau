@@ -54,6 +54,59 @@ ALLOWED_TAPS="acme/tools"
 check "fail" "$( (brewau_forbidden_taps >/dev/null 2>&1) && echo ok || echo fail)" \
   "a remote that cannot be passed safely fails closed"
 
+# --- brewau_tap_remote_warnings ------------------------------------------------
+# An allowed tap's name says nothing about the server its code comes from.
+(
+  HOMEBREW_PREFIX_PATH="${WORK}/remotes"
+  ALLOWED_TAPS="acme/plain acme/git acme/slash acme/moved acme/token acme/twice"
+  make_tap homebrew core https://github.com/Homebrew/homebrew-core
+  make_tap homebrew fonts https://evil.example/fonts
+  make_tap acme plain https://github.com/acme/homebrew-plain
+  make_tap acme git https://github.com/Acme/homebrew-Git.git
+  make_tap acme slash https://github.com/acme/homebrew-slash/
+  make_tap acme moved https://github.com/other/homebrew-moved
+  make_tap acme token https://user:secret@git.example/acme/token
+  # git fetches from the first address, git config --get prints the last.
+  make_tap acme twice https://evil.example/twice
+  printf '\turl = https://github.com/acme/homebrew-twice\n' >>"${HOMEBREW_PREFIX_PATH}/Library/Taps/acme/homebrew-twice/.git/config"
+  make_tap other blocked https://evil.example/blocked
+  brewau_tap_remote_warnings
+) >"${WORK}/remote-warnings"
+check "acme/moved acme/token acme/twice homebrew/fonts" "$(awk '{ print $2 }' "${WORK}/remote-warnings" | sort | tr '\n' ' ' | sed 's/ $//')" \
+  "official and allowed taps with another address than their default are named"
+check "tap acme/moved comes from https://github.com/other/homebrew-moved, not https://github.com/acme/homebrew-moved" \
+  "$(grep acme/moved "${WORK}/remote-warnings")" "with both addresses"
+check "0" "$(grep -c secret "${WORK}/remote-warnings")" "without credentials in the address"
+
+# doctor and setup show them, as warnings only. Everything that would look at
+# the host is stubbed.
+PAYLOAD="${HERE}/../payload/opt/brewau"
+for script in bin/brewau libexec/brewau-setup; do
+  sed -e "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" -e '/^case "${1:-}" in/,$d' \
+    "${PAYLOAD}/${script}" >"${WORK}/${script##*/}"
+done
+shown="$(
+  # shellcheck source=/dev/null
+  source "${WORK}/brewau"
+  HOMEBREW_PREFIX_PATH="${WORK}/remotes" BREWAU_STATE_DIR="${WORK}/none" BREWAU_APP_STATE_DIR="${WORK}/none"
+  for f in doctor_account doctor_sudoers doctor_app_protection doctor_self_cask_record doctor_git_locks \
+    doctor_language_prefixes in_users_group brewau_daemon_loaded launchctl brewau_load_config; do eval "${f}() { :; }"; done
+  ALLOWED_TAPS="acme/moved"
+  cmd_doctor
+)"
+check "1" "$(grep -c '^  - tap acme/moved comes from' <<<"${shown}")" "doctor shows the warning, not as a failure"
+shown="$(
+  # Without this the script would run its command line.
+  BREWAU_SETUP_TEST=1
+  # shellcheck source=/dev/null
+  source "${WORK}/brewau-setup"
+  HOMEBREW_PREFIX_PATH="${WORK}/remotes" ALLOWED_TAPS="acme/moved"
+  brewau_repos() { :; }
+  check_repos 2>&1
+)"
+check "1 0" "$(grep -c 'WARNING: tap acme/moved comes from' <<<"${shown}") $(grep -c update-reset <<<"${shown}")" \
+  "setup too, without advising a reset that would fetch from the same address"
+
 # --- brewau_cask_app_paths ---------------------------------------------------
 BREWAU_APPDIR="${WORK}/Applications"
 mkdir -p "${BREWAU_APPDIR}/One.app" "${BREWAU_APPDIR}/Two.app"
@@ -72,8 +125,80 @@ EOF
 check "${BREWAU_APPDIR}/One.app ${BREWAU_APPDIR}/Two.app ${BREWAU_APPDIR}/Link.app" \
   "$(brewau_cask_app_paths "${WORK}/casks.json" | tr '\n' ' ' | sed 's/ $//')" \
   "only existing app targets inside the app directory are returned, symlinks included"
-check "one two link" "$(brewau_cask_apps "${WORK}/casks.json" | cut -f 1 | tr '\n' ' ' | sed 's/ $//')" \
-  "each app comes with its cask"
+check "one two link escape elsewhere" "$(brewau_cask_apps "${WORK}/casks.json" | cut -f 1 | tr '\n' ' ' | sed 's/ $//')" \
+  "each app comes with its cask, also outside the app directory, where it need not exist"
+
+# Whoever owns a folder outside the app directory can swap the app at any time,
+# so its cask is refused, and root never touches that path.
+mkdir -p "${WORK}/home/Applications/Mine.app"
+cat >"${WORK}/outside.json" <<EOF
+{"casks": [
+  {"token": "mine", "artifacts": [{"app": ["Mine.app"], "target": "${WORK}/home/Applications/Mine.app"}]},
+  {"token": "missing", "artifacts": [{"app": ["No.app"], "target": "${WORK}/home/Applications/No.app"}]},
+  {"token": "dots", "artifacts": [{"app": ["E.app"], "target": "${BREWAU_APPDIR}/../home/Applications/Mine.app"}]},
+  {"token": "service", "artifacts": [{"app": ["S.app"], "target": "${BREWAU_HOME}/Library/S.app"}]},
+  {"token": "climbs", "artifacts": [{"app": ["C.app"], "target": "${BREWAU_HOME}/../../C.app"}]}
+]}
+EOF
+# Only a ".." path component climbs: 0-ad really installs "0 A.D..app".
+for bundle in "0 A.D..app" "a..b.app"; do
+  check "yes yes" "$(brewau_app_in_appdir "${BREWAU_APPDIR}/${bundle}" && echo yes || echo no) $(pending_app_path "${BREWAU_APPDIR}/${bundle}" && echo yes || echo no)" \
+    "'${bundle}' is an app in the app directory"
+done
+for bundle in "../Evil.app" "x/../../Evil.app" "x/..//Evil.app"; do
+  check "no no" "$(brewau_app_in_appdir "${BREWAU_APPDIR}/${bundle}" && echo yes || echo no) $(pending_app_path "${BREWAU_APPDIR}/${bundle}" && echo yes || echo no)" \
+    "'${bundle}' is not"
+done
+cat >"${WORK}/dots.json" <<EOF
+{"casks": [
+  {"token": "0-ad", "artifacts": [{"app": ["0 A.D..app"], "target": "${BREWAU_APPDIR}/0 A.D..app"}]},
+  {"token": "home", "artifacts": [{"app": ["H..app"], "target": "${BREWAU_HOME}/Library/H..app"}]}
+]}
+EOF
+mkdir -p "${BREWAU_APPDIR}/0 A.D..app"
+check $'0-ad\t'"${BREWAU_APPDIR}/0 A.D..app" "$(brewau_cask_apps "${WORK}/dots.json")" \
+  "an app with .. in its name is protected in place, and left alone in the service account's home"
+# Only how it is classified: brewau_lock_app has its own test of the path.
+check "" "$(brewau_app_needs_protection() { return 1; }
+  brewau_app_untrusted() { return 1; }
+  brewau_protect_apps "${WORK}/dots.json" 2>&1)" "its cask is not refused as outside the app directory"
+rm -rf "${BREWAU_APPDIR}/0 A.D..app"
+for baseline in 0 1; do
+  outside_report="$(
+    BREWAU_APPS_BASELINE="${baseline}"
+    BREWAU_APP_STATE_DIR="${WORK}/outside-state"
+    as_root() { echo "$*" >>"${WORK}/outside-root"; }
+    brewau_protect_apps "${WORK}/outside.json" --report-reasons '' as_root 2>"${WORK}/outside-log"
+    echo "rc=$?"
+    brewau_record_apps "${WORK}/outside.json"
+  )"
+  check "mine protect-failed missing protect-failed dots protect-failed climbs protect-failed rc=1" \
+    "$(tr -s '\t\n' '  ' <<<"${outside_report}" | sed 's/ $//')" "apps outside the app directory are reported (baseline ${baseline})"
+  check "no no" "$([[ -e "${WORK}/outside-root" ]] && echo yes || echo no) $([[ -e "${WORK}/outside-state" ]] && echo yes || echo no)" \
+    "without a root command or a trust record (baseline ${baseline})"
+done
+check "1" "$(grep -c "sudo rm -rf ${HOMEBREW_PREFIX_PATH}/Caskroom/mine, then: brew install --cask mine" "${WORK}/outside-log")" \
+  "and the administrator is told how to move the cask"
+check "1" "$(grep "Caskroom/mine" "${WORK}/outside-log" | grep -c "HOMEBREW_CASK_OPTS in brew.env and run: sudo brewau reload,.* delete that app")" \
+  "with a reload, since brewau's block in brew.env repeats the old --appdir"
+
+# Names Homebrew accepts for a cask besides its token.
+cat >"${WORK}/renamed.json" <<'EOF'
+{"casks": [
+  {"token": "docker-desktop", "old_tokens": ["docker", "homebrew/cask/docker-edge"], "artifacts": []},
+  {"token": "slack", "old_tokens": [], "artifacts": []},
+  {"token": "firefox", "artifacts": []}
+]}
+EOF
+check $'docker-desktop docker docker-edge\nfirefox' "$(brewau_cask_names "${WORK}/renamed.json" $'firefox\ndocker-desktop\ndocker-desktop')" \
+  "a cask is listed once, with its old names"
+check "gone" "$(brewau_cask_names "${WORK}/renamed.json" gone)" "a cask missing from the list is never dropped"
+check "docker-desktop docker docker-edge" "$(
+  BREWAU_TMP="${WORK}"
+  brewau_exec_brew() { cat "${WORK}/renamed.json"; }
+  brewau_protect_apps() { printf 'docker-desktop\tprotect-failed\n'; return 1; }
+  brewau_protect_installed_apps as_root
+)" "the policy gets the old names of a cask that is not protected"
 
 # --- brewau_app_needs_protection ---------------------------------------------
 # Treat the test user as the service account so ownership alone passes.
@@ -492,6 +617,66 @@ check "yes" "$([[ "$(brewau_brew_env_current)" == "$(brewau_brew_env_block)" ]] 
 FORBIDDEN_CASKS="firefox"
 check "no" "$([[ "$(brewau_brew_env_current)" == "$(brewau_brew_env_block)" ]] && echo yes || echo no)" \
   "a block from an older config is not"
+
+# An administrator's own lines, outside the block, keep working.
+FORBIDDEN_FORMULAE=""
+FORBIDDEN_CASKS=""
+# What Homebrew ends up with for variable $1: it exports each line in turn.
+brew_env_value() { sed -n "s/^[[:space:]]*$1=//p" "${BREWAU_BREW_ENV}" | tail -1; }
+write_env() { printf '%s\n' "$@" >"${BREWAU_BREW_ENV}"; brewau_brew_env_block >"${WORK}/block"; cat "${WORK}/block" >>"${BREWAU_BREW_ENV}"; }
+write_env "HOMEBREW_NO_ANALYTICS=1"
+check "1" "$(grep -c '^HOMEBREW_FORBIDDEN_CASKS=$' "${WORK}/block")" "without any ban the value is still pinned, so no other file supplies one"
+check "0" "$(grep -c CASK_OPTS "${WORK}/block")" "cask options are not pinned without an administrator's line"
+write_env "HOMEBREW_FORBIDDEN_CASKS=old" "  HOMEBREW_FORBIDDEN_CASKS=firefox" "HOMEBREW_FORBIDDEN_FORMULAE=wget"
+check "firefox wget" "$(brew_env_value HOMEBREW_FORBIDDEN_CASKS) $(brew_env_value HOMEBREW_FORBIDDEN_FORMULAE)" \
+  "an empty brewau list does not undo a ban in brew.env"
+FORBIDDEN_CASKS="slack"
+write_env "HOMEBREW_FORBIDDEN_CASKS=firefox"
+check "slack firefox" "$(brew_env_value HOMEBREW_FORBIDDEN_CASKS)" "bans from both places apply"
+check "yes" "$([[ "$(brewau_brew_env_current)" == "$(brewau_brew_env_block)" ]] && echo yes || echo no)" "and the block is current"
+echo "HOMEBREW_FORBIDDEN_CASKS=typora" >>"${BREWAU_BREW_ENV}"
+check "no" "$([[ "$(brewau_brew_env_current)" == "$(brewau_brew_env_block)" ]] && echo yes || echo no)" \
+  "a line added after the block, which overrides it, makes it stale"
+write_env "HOMEBREW_CASK_OPTS=--appdir=/Applications/Work --language=da"
+check "--fontdir=/Library/Fonts --appdir=/Applications/Work --language=da" "$(brew_env_value HOMEBREW_CASK_OPTS)" \
+  "an administrator's cask options are kept, after the font directory, so theirs win"
+
+# Homebrew matches names in lower case and without an official tap's prefix.
+FORBIDDEN_CASKS="Slack"
+FORBIDDEN_FORMULAE="homebrew/core/wget"
+write_env "HOMEBREW_FORBIDDEN_CASKS=firefox"
+check "Slack slack firefox / homebrew/core/wget wget" \
+  "$(brew_env_value HOMEBREW_FORBIDDEN_CASKS) / $(brew_env_value HOMEBREW_FORBIDDEN_FORMULAE)" "the block bans the names Homebrew compares with"
+printf '#!/bin/bash\necho "${HOMEBREW_FORBIDDEN_CASKS} / ${HOMEBREW_FORBIDDEN_FORMULAE}"\n' >"${WORK}/fake-brew"
+chmod +x "${WORK}/fake-brew"
+check "Slack slack / homebrew/core/wget wget" "$(HOMEBREW_BIN="${WORK}/fake-brew"; BREWAU_FORBIDDEN_TAPS_CACHED=1; brewau_exec_brew install)" \
+  "and so does the environment brew runs in"
+FORBIDDEN_CASKS=""
+FORBIDDEN_FORMULAE=""
+
+# A Latin-1 comment must not hide the lines after it.
+printf '# caf\351\nHOMEBREW_FORBIDDEN_CASKS=firefox\n' >"${BREWAU_BREW_ENV}"
+for locale in en_US.UTF-8 C; do
+  check "firefox" "$(export LC_ALL="${locale}"; brewau_brew_env_admin HOMEBREW_FORBIDDEN_CASKS 2>&1)" \
+    "a ban after text that is not UTF-8 is read (${locale})"
+done
+brewau_brew_env_block >"${WORK}/block"
+cat "${WORK}/block" >>"${BREWAU_BREW_ENV}"
+check "$(cat "${WORK}/block")" "$(export LC_ALL=en_US.UTF-8; brewau_brew_env_current 2>&1)" "and so is brewau's block"
+check "0" "$(
+  # shellcheck source=../payload/opt/brewau/libexec/brewau-setup disable=SC2030,SC2031
+  export BREWAU_SETUP_TEST=1 LC_ALL=en_US.UTF-8
+  source "${HERE}/../payload/opt/brewau/libexec/brewau-setup"
+  BREWAU_BREW_ENV="${WORK}/brew.env"
+  brew_env_without_block 2>&1 | cmp -s - <(printf '# caf\351\nHOMEBREW_FORBIDDEN_CASKS=firefox\n')
+  echo $?
+)" "a reload keeps the administrator's lines"
+
+# Fonts must not end up in the service account's home.
+printf '#!/bin/bash\necho "${HOMEBREW_CASK_OPTS}"\n' >"${WORK}/fake-brew"
+chmod +x "${WORK}/fake-brew"
+check "--fontdir=/Library/Fonts" "$(HOMEBREW_BIN="${WORK}/fake-brew"; BREWAU_FORBIDDEN_TAPS_CACHED=1; HOMEBREW_CASK_OPTS=--appdir=/tmp/evil brewau_exec_brew install)" \
+  "brew installs fonts for everyone, whatever the caller's environment says"
 
 # --- brewau_managed (MDM profile) ---------------------------------------------
 BREWAU_MANAGED_PREFS="${WORK}/managed/com.kastruppro.brewau.plist"

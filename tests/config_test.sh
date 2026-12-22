@@ -89,6 +89,64 @@ check "0" "$(value AUTO_UPGRADE 'AUTO_UPGRADE="Off"')" "off means 0"
 check "valid" "$(load 1 'AUTO_UPGRADE="true"' 'UPGRADE_GREEDY="no"')" "spelled-out booleans are accepted when editing"
 check "acme/tools" "$(value ALLOWED_TAPS 'ALLOWED_TAPS="Acme/Tools"')" "taps are case-insensitive"
 
+# The lists stay as written: `brewau config` shows, adds to and saves them.
+check "Firefox homebrew/cask/slack" "$(value FORBIDDEN_CASKS 'FORBIDDEN_CASKS="Firefox homebrew/cask/slack"')" \
+  "loading leaves the forbidden casks as written"
+check "acme/tools/Thing" "$(value FORBIDDEN_FORMULAE 'FORBIDDEN_FORMULAE="acme/tools/Thing"')" "and the forbidden formulae"
+
+# Homebrew compares these with the short, normally lower-case name. A tap may
+# still have a formula with capitals, so the spelling given is kept as well.
+check "Firefox firefox slack" "$(brewau_forbidden_names "Firefox slack")" "a forbidden cask also matches in lower case"
+check "acme/tools/Thing acme/tools/thing" "$(brewau_forbidden_names "acme/tools/Thing")" "a forbidden formula too"
+check "homebrew/cask/firefox firefox" "$(brewau_forbidden_names "homebrew/cask/firefox")" \
+  "an official tap's prefix does not hide a forbidden cask"
+check "homebrew/core/wget wget" "$(brewau_forbidden_names "homebrew/core/wget")" "nor a forbidden formula"
+check "" "$(brewau_forbidden_names "")" "no forbidden casks stay none"
+
+# --- brewau config add|remove on the forbidden lists ---------------------------
+PAYLOAD="${HERE}/../payload/opt/brewau"
+sed -e "s#^BREWAU_LIBEXEC=.*#BREWAU_LIBEXEC=\"${PAYLOAD}/libexec\"#" -e '/^case "${1:-}" in/,$d' \
+  "${PAYLOAD}/bin/brewau" >"${WORK}/brewau"
+# change <old value> <args...>: runs config_change on FORBIDDEN_CASKS="<old
+# value>"; prints the value it saves. Messages go to ${WORK}/messages.
+change() {
+  local old="$1"
+  shift
+  printf 'FORBIDDEN_CASKS="%s"\n' "${old}" >"${WORK}/brewau.conf"
+  (
+    # shellcheck source=/dev/null
+    source "${WORK}/brewau"
+    BREWAU_BREW_ENV="${WORK}/brew.env"
+    config_change "$1" "${WORK}/brewau.conf" FORBIDDEN_CASKS "${@:2}"
+  ) >/dev/null 2>"${WORK}/messages" || echo "failed"
+  sed -n 's/^FORBIDDEN_CASKS="\(.*\)"$/\1/p' "${WORK}/brewau.conf"
+}
+messages() { cat "${WORK}/messages"; }
+: >"${WORK}/brew.env"
+check "slack" "$(change "Firefox slack" remove Firefox)" "removing a ban leaves no other spelling of it behind"
+check "" "$(messages)" "without a warning"
+check "Firefox slack" "$(change "Firefox" add slack)" "adding a ban does not double the others"
+check "" "$(messages)" "without a warning either"
+check "Firefox" "$(change "Firefox" remove firefox)" "a ban written differently stays"
+NOT_LISTED="is not in FORBIDDEN_CASKS; an entry is removed only as it is written there"
+check "brewau: firefox ${NOT_LISTED}" "$(messages)" "and that is said"
+check "Firefox" "$(change "Firefox slack" remove firefox slack)" "also when another entry is removed with it"
+check "brewau: firefox ${NOT_LISTED}" "$(messages)" "the one that is not is named"
+check "Firefox slack" "$(change "Firefox  slack" remove "firefox,Slack")" "and when only the spacing changes"
+check "brewau: firefox ${NOT_LISTED}"$'\n'"brewau: Slack ${NOT_LISTED}" "$(messages)" "each of them"
+check "Firefox" "$(change "Firefox" add Firefox)" "adding a ban again changes nothing"
+check "" "$(messages)" "and says nothing about removing"
+check "Firefox" "$(change "Firefox firefox" remove firefox)" "one of two spellings is removed"
+check "1" "$(messages | grep -c 'firefox is still forbidden, by Firefox')" "but the ban still applies, and that is said"
+check "acme/tools/thing" "$(change "acme/tools/thing thing" remove thing)" "a ban in one tap is narrower than the short name"
+check "" "$(messages)" "so the short name is no longer forbidden"
+check "thing" "$(change "acme/tools/thing thing" remove acme/tools/thing)" "the short name covers every tap"
+check "1" "$(messages | grep -c 'acme/tools/thing is still forbidden, by thing')" "so the tap's package still is"
+echo "HOMEBREW_FORBIDDEN_CASKS=firefox" >"${WORK}/brew.env"
+check "" "$(change "Firefox" remove Firefox)" "a ban that brew.env has too is removed from brewau.conf"
+check "1" "$(messages | grep -c "Firefox is still forbidden, by firefox in ${WORK}/brew.env")" "and brew.env is named"
+: >"${WORK}/brew.env"
+
 printf 'UPGRADE_HOUR="24"\n' >"${WORK}/brewau.conf"
 check "1" "$(brewau_load_config "${WORK}/brewau.conf" 2>&1 >/dev/null | grep -c 'warning: UPGRADE_HOUR')" \
   "a runtime problem is reported"

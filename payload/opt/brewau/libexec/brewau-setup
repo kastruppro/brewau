@@ -331,6 +331,7 @@ check_repos() {
     found=1
     while IFS= read -r dir; do log "WARNING: ${dir}"; done <<<"${problems}"
   done < <(brewau_repos)
+  while IFS= read -r dir; do log "WARNING: ${dir}"; done < <(brewau_tap_remote_warnings)
   if [[ ${found} -eq 1 ]]; then
     log "WARNING: _brewau runs this code as root. Unless you made these changes, reset to upstream:"
     log "  sudo -u ${BREWAU_USER} /opt/homebrew/bin/brew update-reset   (discards local changes)"

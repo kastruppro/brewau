@@ -563,6 +563,7 @@ cmd_doctor() {
     done < <(brewau_repo_problems "${dir}")
   done < <(brewau_repos)
   [[ ${repos_ok} -eq 0 ]] || ok "Homebrew's repository and taps have no git config or hooks that run commands"
+  brewau_tap_remote_warnings | sed 's/^/  - /'
 
   local marker
   for marker in "${BREWAU_APP_STATE_DIR}"/*.untrusted; do
@@ -757,6 +758,10 @@ config_change() {
   else
     for word in ${current}; do
       brewau_in_words "${word}" "${words}" || kept="${kept:+${kept} }${word}"
+    done
+    for word in ${words}; do
+      brewau_in_words "${word}" "${current}" ||
+        echo "brewau: ${word} is not in ${key}; an entry is removed only as it is written there" >&2
     done
     current="${kept}"
   fi
