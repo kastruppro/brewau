@@ -346,6 +346,7 @@ make install               # install this checkout locally (sudo)
 xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <TEAMID>
 
 make release INSTALLER_IDENTITY="Developer ID Installer: Your Name (TEAMID)" NOTARY_PROFILE=<profile>
+# NOTARIZE=<script> replaces the maintainer's own notarization script (see the Makefile)
 # upload build/brewau-<version>.pkg and build/brewau.pkg to GitHub release v<version>
 make tap TAP_DIR=../homebrew-tap   # point the cask at the release; then push the tap
 ```

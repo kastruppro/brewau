@@ -7,9 +7,8 @@ ROOT := $(BUILD)/root
 #   make release INSTALLER_IDENTITY="Developer ID Installer: Jane Doe (TEAMID)"
 INSTALLER_IDENTITY ?= Developer ID Installer: Tobias Jul Kastrup (5W98EXLE44)
 NOTARY_PROFILE ?= kastruppro-notary
-# How notarytool authenticates; when the keychain profile is not reachable, pass the API key:
-#   make tap NOTARY_AUTH="--key <AuthKey.p8> --key-id <KEY_ID> --issuer <ISSUER_ID>"
-NOTARY_AUTH ?= --keychain-profile "$(NOTARY_PROFILE)"
+# Submits, staples and verifies the package. Called as: $(NOTARIZE) --profile <profile> <pkg>
+NOTARIZE ?= $(HOME)/CODE/_scripts/notarize.sh
 # Checkout of github.com/kastruppro/homebrew-tap, updated by `make tap`.
 TAP_DIR ?= ../homebrew-tap
 APPLICATION_IDENTITY ?= Developer ID Application: Tobias Jul Kastrup (5W98EXLE44)
@@ -90,9 +89,7 @@ sign: pkg
 	pkgutil --check-signature $(SIGNED_PKG)
 
 notarize: sign
-	xcrun notarytool submit $(SIGNED_PKG) $(NOTARY_AUTH) --wait
-	xcrun stapler staple $(SIGNED_PKG)
-	spctl --assess --type install --verbose $(SIGNED_PKG)
+	"$(NOTARIZE)" --profile "$(NOTARY_PROFILE)" $(SIGNED_PKG)
 
 # install.sh downloads releases/latest/download/brewau.pkg, so upload that name.
 release: notarize
