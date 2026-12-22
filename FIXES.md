@@ -170,6 +170,14 @@ Known gaps:
 - [ ] Repair can bring back an app that was deleted after a crash. Deliberate: preferred over
   risking the only copy.
 
+Nice to have, left out of the 20:
+
+- [ ] `brewau restore-shell` drops the rest of `.zshrc` if the END marker is gone.
+- [ ] Services started by an alias are not relocated (`brewau-services`).
+- [ ] `common.sh` starts one `plutil` process per field when it reads a cask's app list.
+- [ ] `app/Core.swift` still supports old result files (about 85 lines with tests).
+- [ ] Remove the unused logo drafts (`branding/logo/concepts*`).
+
 ## Fixed
 
 ### Security
