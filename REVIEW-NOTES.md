@@ -115,23 +115,30 @@ reported again as new bugs. Add evidence when an entry changes.
     say so.
 
 - **A staging directory (`app-copy.*`) is locked by whoever works in it** (`brewau_lock_staging`, a
-  `flock` on `lock` in the directory, on descriptor 9). `brewau_lock_app` takes it before it moves
-  the app, `restore_apps` before it touches the directory. The tools they start inherit the
-  descriptor, so the lock covers a living holder in every step of the work, also between two tools
-  and when only the shell was killed. Take it in the shell that does the work: `sudo` closes the
-  descriptor. A new tool that closes inherited descriptors and works on after the shell has ended
-  would not be covered. An administrator's own `sudo mv` in the directory does not take the lock.
-  Checked in /bin/bash 3.2, 2026-12-24.
+  `flock` on `lock` in the directory, on descriptor 9). `brewau_lock_app` takes it before it changes
+  anything, and without it returns with the app and the directory untouched; the next restore removes
+  the empty directory. `restore_apps` takes it before it touches the directory. The tools they start
+  inherit the descriptor, so the lock covers a living holder in every step of the work, also between
+  two tools and when only the shell was killed. Take it in the shell that does the work: `sudo`
+  closes the descriptor. A new tool that closes inherited descriptors and works on after the shell
+  has ended would not be covered. Checked in /bin/bash 3.2, 2026-12-24.
+  - A FIFO or symlink called `lock` could hold up or redirect the opening of the lock file, but only
+    root can put one there: the parent is root:wheel 0755 and `mktemp -d` makes the directory private.
+  - `restore_apps` removes `unlink-copy.*` (copies of hard-linked files) before it takes any app's
+    lock, as it did before the lock existed. The lock covers `app-copy.*` only, so a lock step that is
+    still alive can lose such a copy and fail.
 
-- **The `pgrep` check in `restore_apps` only covers directories without a lock file**, which older
-  versions left. It is a fallback with a known limit: it sees a tool that has the path in its
-  arguments, not the shell that runs between two tools, so it can miss a holder that is still at
-  work. Do not remove it, and do not report that limit as new. It needs both `-u` and `-U`: `-U`
-  (real user) leaves out set-uid root programs that an ordinary user started, whose arguments that
-  user picks; `-u` (effective user) leaves out what root started but now runs as someone else, which
-  cannot get into the directory anyway. `-U 0` relies on sudo's default (`stay_setuid` not set). If
-  an administrator sets `Defaults stay_setuid`, tools started through `sudo` keep `_brewau` as their
-  real user and the fallback misses them; directories with a lock file are not affected.
+- **`restore_apps` also runs `pgrep` every time, with or without a lock file; keep both checks.** The
+  lock only stops those who take it. `pgrep` finds the rest: a tool of an older version, whose
+  directory can have a lock file from a restore that was killed, and an administrator's own command,
+  such as `sudo mv`, while it runs with the path in its arguments. It does not see a shell between two
+  tools, so an older version's step can still be missed there; that limit is known. It needs both `-u`
+  and `-U`: `-U` (real user) leaves out set-uid root programs that an ordinary user started, whose
+  arguments that user picks; `-u` (effective user) leaves out what root started but now runs as
+  someone else, which cannot get into the directory anyway. `-U 0` relies on sudo's default
+  (`stay_setuid` not set). If an administrator sets `Defaults stay_setuid`, tools started through
+  `sudo` keep the caller (`_brewau` in a scheduled run) as their real user and `pgrep` misses them;
+  those that hold the lock are still covered.
 
 - **Known limits of related checks** (review of `c1f61bc`, 2026-12-24), left as they are:
   - `brewau doctor` goes by the real user (`ruser`) when it looks for a lock holder, not by both. It
@@ -140,7 +147,7 @@ reported again as new bugs. Add evidence when an entry changes.
   - The Git check in `brewau doctor` runs before its search for lock files, so a Git that starts in
     between can have its lock listed. The message asks to confirm that no Git is running. If the
     check fails, doctor says so but does not count it as an error.
-  - The `sed` that escapes the path for the `pgrep` fallback runs in the caller's locale. The path is
+  - The `sed` that escapes the path for that `pgrep` runs in the caller's locale. The path is
     brewau's own, and an empty pattern makes `pgrep` fail, which counts as in use.
   - `relocate_agent` treats a plist it cannot read as one with nothing to relocate. It runs as the
     user, on the user's own files.

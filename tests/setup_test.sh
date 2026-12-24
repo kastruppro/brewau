@@ -406,12 +406,30 @@ got="$(restore_fixture 2>&1)"
 check "1 gone unmarked 1 yes" "$? $(lost_state) $([[ "${got}" == *"could not lock ${STAGED}/app-copy."* ]] && echo yes || echo "${got}")" \
   "an app is left alone if its staging directory cannot be locked"
 
-# Older versions left no lock file. There, a process with the path in its arguments means it is not a leftover.
+# A lock step that cannot take the lock changes nothing, also not what whoever holds it works with.
+staged_app
+chflags uchg "${BREWAU_APPDIR}/Lost.app"
+(BREWAU_STAGING_DIR="${STAGED}"; brewau_lock_staging() { : >"$1/lock"; return 75; }; brewau_lock_app "${BREWAU_APPDIR}/Lost.app") >/dev/null 2>&1
+check "1 original unmarked 1 lock uchg" \
+  "$? $(lost_state) $(ls -A "${STAGED}"/app-copy.*) $(stat -f %Sf "${BREWAU_APPDIR}/Lost.app")" \
+  "without the lock, an app keeps its flags and the staging directory stays"
+chflags nouchg "${BREWAU_APPDIR}/Lost.app"
+restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "a restore removes that directory"
+mkdir -m 700 "${STAGED}/app-copy.AAAAAA"
+restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "and one without anything in it"
+
+# Older versions do not take the lock. A process with the path in its arguments means it is not a leftover.
 older_staging
 /usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
 sleep 0.3
 restore_fixture >/dev/null 2>&1
 check "1 gone unmarked 1" "$? $(lost_state)" "an app another process still works on is left alone"
+# As a restore leaves it that was killed before it changed anything.
+: >"$(echo "${STAGED}"/app-copy.*)/lock"
+restore_fixture >/dev/null 2>&1
+check "1 gone unmarked 1" "$? $(lost_state)" "also if there is a lock file, which that process does not hold"
 kill "${staging_pid}" 2>/dev/null
 wait "${staging_pid}" 2>/dev/null
 # One process whose arguments are not valid UTF-8 makes pgrep -f give up in a UTF-8 locale.

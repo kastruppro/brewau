@@ -981,9 +981,11 @@ brewau_lock_app() {
   local app="$1" tmp result=0
   [[ "${app}" == "${BREWAU_APPDIR}"/*.app && "${app}/" != */../* && -d "${app}" && ! -L "${app}" ]] || return 1
   tmp="$(mktemp -d "${BREWAU_STAGING_DIR}/app-copy.XXXXXX")" || return 1
+  # Without the lock, change nothing: whoever holds it, or the next restore, removes the directory.
+  brewau_lock_staging "${tmp}" || { exec 9>&-; return 1; }
   # With uchg (which its owner may set), not even root can move it.
   /usr/bin/chflags -h nouchg,nouappnd "${app}" 2>/dev/null
-  if brewau_lock_staging "${tmp}" && mkdir "${tmp}/old" "${tmp}/new" && printf '%s' "${app}" >"${tmp}/app" && mv -h "${app}" "${tmp}/old/"; then
+  if mkdir "${tmp}/old" "${tmp}/new" && printf '%s' "${app}" >"${tmp}/app" && mv -h "${app}" "${tmp}/old/"; then
     brewau_finish_lock_app "${tmp}" "${app}" || result=1
   else
     result=1

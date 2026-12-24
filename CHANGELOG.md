@@ -87,9 +87,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   staging directory is now locked while it is in use. Without that, repair could start on top of the
   unfinished work, which could leave an extra file in the app and break its signature. Putting apps
   back is new in 0.10.3, so no released version had this error.
-- For apps that a version without this lock left in staging, repair looks for a process that still
-  uses them. That check, and the one in `brewau doctor`, only count processes that root (or
-  `_brewau`) started, so another user's program cannot keep an app from being put back.
+- Repair also looks for a process that still uses a staged app without taking that lock, such as one
+  that an older version started or an administrator's own `sudo mv`. That check, and the one in
+  `brewau doctor`, only count processes that root (or `_brewau`) started, so another user's program
+  cannot keep an app from being put back.
 
 ### Security
 

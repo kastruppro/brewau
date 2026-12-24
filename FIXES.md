@@ -287,9 +287,16 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
   never released. The directory now has a lock of its own, which the shell and every tool it starts
   hold (`brewau_lock_staging`): in the same test the app was left alone in 26 of 26 runs. With the
   shell killed and only a child alive, restore went ahead in 30 of 30 runs before and in none of 30
-  now. The process check stays for directories without a lock file.
+  now. The process check stays for directories without a lock file (since changed, see below).
 - [x] Nothing tested that this process check also needs the effective user (`-u`). It does now.
 - [x] The search in a user's plist during uninstall (`restore_services`) runs under `LC_ALL=C` too.
+- [x] A lock file turned the process check off. A restore that was killed after it made one in an
+  older version's directory could so hide that version's `ditto`, which does not take the lock, from
+  the next restore. `restore_apps` now runs the process check every time and takes the lock as well.
+  That also finds an administrator's own `sudo mv` again. Never released.
+- [x] `brewau_lock_app` cleared the app's flags before it had the lock, and removed the staging
+  directory even without it. It now takes the lock first, and changes nothing if it cannot. The next
+  restore removes the empty directory.
 
 Reviewed on a frozen snapshot across the audit and both fix rounds, with each finding checked in
 the code before it was fixed. Full shell suite and lint queued on `55dac76`.
