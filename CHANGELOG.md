@@ -74,6 +74,13 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   `homebrew/core/` or `homebrew/cask/` prefix no longer make a ban miss. `brewau config` warns
   when a removed ban still applies.
 - `brew update-reset` waits for running brewau jobs.
+- The policy checks the command, its subcommand names, taps, options and service names under a
+  fixed C locale, so the locale a caller passes through `sudo` cannot change which ones it
+  accepts. The path that forwards the caller's locale to brew keeps doing its own check in a
+  subshell, so brew still runs in the user's locale.
+- `brew help`, `brew --help` and `brew -h` accept at most the name of one command built into
+  Homebrew, and `brew commands` takes no arguments; a package name is no longer passed on to
+  Homebrew's own command lookup.
 
 ## [0.10.2] - 2026-12-04
 

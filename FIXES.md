@@ -229,6 +229,28 @@ Nice to have, left out of the 20:
 - [ ] `app/Core.swift` still supports old result files (about 85 lines with tests).
 - [ ] Remove the unused logo drafts (`branding/logo/concepts*`).
 
+## 2026-12-24: locale and brew help audit
+
+Audit of `9a5a9a5` and the tap repo, then a review of the fixes. Fixed on `fix/ponytail-2026-12-24`,
+not yet released. Checked against the code and Homebrew 7.0.22; tested with the shell suite (no root).
+
+- [x] The policy's command, name, tap, option and service checks are bash patterns that honoured
+  the locale `sudo` forwards from the caller, so a crafted locale could make them accept input
+  they should reject. All boundary validation now runs under a fixed `LC_ALL=C` (`check_command`
+  and the name, tap, option, service and `brewau_lower` helpers). The path that forwards the
+  caller's locale to brew does its own C-locale check in a subshell, so it still hands brew the
+  user's real `LANG`/`LC_*` (3edcf4a).
+- [x] `brew help`, `--help` and `-h` passed a package name on to Homebrew, which runs an external
+  `brew-<name>` program for a name it does not know; as `_brewau` that program runs with the
+  account's sudo rights. They now take at most one name, which must be a command built into
+  Homebrew, and `brew commands` takes no arguments (236c9c0, first narrowed in 59bd542).
+- [x] The check of a blocked tap's remote, and of tap names, followed the caller's locale too, so
+  a crafted locale could keep a tap from being blocked. Both now run under `LC_ALL=C` (55dac76).
+
+Reviewed on a frozen snapshot by reviewer-claude (audit and both fix rounds) and the orchestrator,
+who checked each finding in the code; reviewer-codex ran the audit but its provider's content
+filter refused the re-check. Full shell suite and lint queued on `55dac76`.
+
 ## Fixed
 
 ### Security

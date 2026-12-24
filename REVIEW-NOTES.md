@@ -68,3 +68,22 @@ reported again as new bugs. Add evidence when an entry changes.
   descriptor is not reported by the `lsof` check, which looks for descriptors open for writing.
   Its later writes go to the old inode and are missing from the copy. Accepted limit of the
   check; do not report it as new.
+
+## Maintenance rules
+
+- **`READ_COMMANDS` and `WRITE_COMMANDS` may only hold commands built into Homebrew** (or internal
+  aliases of them), because `brew help` now accepts any word in either list as a name. A word that
+  is not built in would let `brew help <word>` reach Homebrew's lookup for an external
+  `brew-<word>` program, which runs as `_brewau`. Checked against Homebrew 7.0.22 on 2026-12-24:
+  every current word is a built-in command or an internal alias (`ls`, `ln`, `rm`, `remove`,
+  `abv`, `dr`). Do not add a non-built-in word to either list.
+
+- **Boundary validation runs under `LC_ALL=C` per function, on purpose** (`check_command` and the
+  name, tap, option, service and `brewau_lower` helpers). Do not replace this with one global
+  `export LC_ALL=C`: the path that forwards the caller's locale to brew must still hand brew the
+  user's real `LANG`/`LC_*`, so it does its C-locale check in a subshell. A global export would
+  change the locale brew itself runs in. Checked in /bin/bash 3.2, 2026-12-24.
+
+- **`brewau.conf` is parsed under the caller's locale**, but only an administrator can write it
+  (`settings.lock`), so it is not a boundary a `brewau_users` member can reach. Do not report it
+  as a locale escalation.
