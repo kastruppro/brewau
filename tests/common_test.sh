@@ -845,6 +845,11 @@ BREW
   brewau_release_service_keg() { echo "handed back $1" >>"${WORK}/cache-calls"; }
   brewau_root_cache init || return
   case "${scenario}" in
+    missing) rm -r "${BREWAU_ROOT_CACHE}" ;;
+    missing-api) rm -r "${BREWAU_ROOT_CACHE}/api" ;;
+    missing-internal) rm -r "${BREWAU_ROOT_CACHE}/api/internal" ;;
+    missing-parent-writable) rm -r "${BREWAU_ROOT_CACHE}"; chmod g+w "${BREWAU_ROOT_CACHE%/*}" ;;
+    dangling-link) rm -r "${BREWAU_ROOT_CACHE}"; ln -s "${fixture}/nowhere" "${BREWAU_ROOT_CACHE}" ;;
     init) stat -f '%Lp' "${BREWAU_ROOT_CACHE}" "${BREWAU_ROOT_CACHE}/api" "${BREWAU_ROOT_CACHE}/api/internal"; return ;;
     writable) chmod g+w "${BREWAU_ROOT_CACHE}" ;;
     parent-writable) chmod g+w "${BREWAU_ROOT_CACHE%/*}" ;;
@@ -908,6 +913,7 @@ BREW
       cd "${BREWAU_ROOT_CACHE}" && stat -f '%Lp %N' . api api/internal bootsnap bootsnap/key tool-selection
       return
       ;;
+    missing*) stat -f '%Lp' "${BREWAU_ROOT_CACHE}" "${BREWAU_ROOT_CACHE}/api" "${BREWAU_ROOT_CACHE}/api/internal"; return ;;
     leftover) (cd "${BREWAU_ROOT_CACHE}/api" && find . -name '.api-*' | sort); return ;;
   esac
   cat "${WORK}/cache-calls"
@@ -919,6 +925,9 @@ check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot service
   "$(service_cache_fixture latin1 2>&1)" "a comment in brew.env that is not UTF-8 does not stop a root service"
 check $'700 .\n700 api\n700 api/internal\n755 bootsnap\n755 bootsnap/key\n755 tool-selection' "$(service_cache_fixture twice 2>&1)" \
   "directories Homebrew creates in the root cache do not stop the next service command or setup"
+for scenario in missing missing-api missing-internal; do
+  check $'700\n700\n700' "$(service_cache_fixture "${scenario}" 2>&1)" "a service command creates the root cache directory again: ${scenario}"
+done
 check $'./.api-folder00\n./.api-other' "$(service_cache_fixture leftover 2>&1)" "a copy removes what a killed one left behind"
 check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot services start tailscale\nhanded back tailscale' \
   "$(service_cache_fixture stopped 2>&1)" "a stop request after an upgrade does not keep the old daemon running"
@@ -962,9 +971,9 @@ check "lock free" "$(hanging_left)" "with brew's children gone, no root Homebrew
   declare -f passthrough_env with_operation_lock
   printf 'with_operation_lock 1 /bin/bash %q\n' "${WORK}/hanging-service.sh"
 } >"${WORK}/terminal.sh"
-for signal in INT HUP; do
+for signal in INT HUP QUIT; do
   hanging_service interrupt
-  /usr/bin/perl -e 'setpgrp(0, 0); $SIG{INT} = $SIG{HUP} = "DEFAULT"; exec { $ARGV[0] } @ARGV' \
+  /usr/bin/perl -e 'setpgrp(0, 0); $SIG{$_} = "DEFAULT" for qw(INT HUP QUIT); exec { $ARGV[0] } @ARGV' \
     /bin/bash "${WORK}/terminal.sh" >"${WORK}/terminal.out" 2>&1 &
   hanging=$!
   for ((i = 0; i < 200; i++)); do [[ -s "${WORK}/hanging-pids" ]] && break; sleep 0.05; done
@@ -972,16 +981,18 @@ for signal in INT HUP; do
   wait "${hanging}" 2>/dev/null
   # The lock is held until brew has ended.
   for ((i = 0; i < 100; i++)); do with_operation_lock 0 /usr/bin/true 2>/dev/null && break; sleep 0.05; done
-  # A hangup ends bash and so the lock at once; the watchdog then needs up to 2 seconds.
+  # A hangup or quit ends bash and so the lock at once; the watchdog then needs up to 2 seconds.
   [[ "${signal}" == INT ]] || for ((i = 0; i < 100; i++)); do
     # shellcheck disable=SC2046
     kill -0 $(cat "${WORK}/hanging-pids") 2>/dev/null || break
     sleep 0.05
   done
   check "lock free" "$(hanging_left)" "${signal} in the terminal also ends brew"
+  for ((i = 0; i < 40; i++)); do [[ -n "$(ls "${WORK}/service-cache/service-tmp")" ]] || break; sleep 0.05; done
+  check "" "$(ls "${WORK}/service-cache/service-tmp")" "and ${signal} leaves no copy of the owner's Homebrew settings"
 done
 
-for scenario in writable parent-writable nested-writable readable acl link derived-link source-link source-directory-link source-fifo root-env system-env xdg-root-env; do
+for scenario in writable parent-writable missing-parent-writable dangling-link nested-writable readable acl link derived-link source-link source-directory-link source-fifo root-env system-env xdg-root-env; do
   output="$(service_cache_fixture "${scenario}" 2>&1)"
   check 1 "$?" "cache preparation refuses ${scenario}"
   case "${scenario}" in
@@ -1022,6 +1033,55 @@ check 0 "$(/usr/bin/perl -MFcntl=:flock -e '
 update_status=0
 brewau_bound_update 0.5 /usr/bin/perl -e '$SIG{INT} = sub { exit 130 }; sleep 10' || update_status=$?
 check 124 "${update_status}" "a graceful timeout needs no forced termination"
+
+# A signal must end the worker itself: bash goes on after a command that only exits.
+signal_worker() {
+  local signal="$1" scenario="$2"
+  rm -f "${WORK}/signal-started" "${WORK}/brew-group.1.2"
+  {
+    printf 'source %q\ncd %q || exit\n' "${HERE}/../payload/opt/brewau/libexec/common.sh" "${WORK}"
+    # shellcheck disable=SC2016
+    case "${scenario}" in
+      early) echo "eval \"\$(declare -f brewau_brew_worker | sed 's/my \\\$registered/kill(\"${signal}\", \$\$); &/')\"" ;;
+      ignored) echo "trap '' ${signal}" ;;
+    esac
+    # The parent of brew is the worker.
+    printf 'brewau_brew_worker 0 . 1.2 /bin/bash -c %q\n' "touch signal-started; kill -s ${signal} \$PPID; sleep 0.5; exit 7"
+    # shellcheck disable=SC2016
+    echo 'echo "$? $(ls signal-started brew-group.1.2 2>/dev/null | tr "\n" " ")"'
+  } >"${WORK}/signal-worker.sh"
+  /usr/bin/perl -e '$SIG{$_} = "DEFAULT" for qw(INT HUP QUIT TERM); exec { $ARGV[0] } @ARGV' /bin/bash "${WORK}/signal-worker.sh" 2>/dev/null
+}
+for signal in "INT 130" "HUP 129" "QUIT 131" "TERM 143"; do
+  check "${signal#* } signal-started " "$(signal_worker "${signal% *}" running)" "${signal% *} ends the worker and removes its group file"
+  check "${signal#* } " "$(signal_worker "${signal% *}" early)" "${signal% *} before brew starts ends the worker without starting brew"
+done
+for signal in INT HUP QUIT; do
+  check "7 signal-started " "$(signal_worker "${signal}" ignored)" "an ignored ${signal} stays ignored"
+done
+
+# Ctrl-C during the update of a self-update: setup's own function, without its sudo.
+printf '#!/bin/bash\ntouch %q\nsleep 60\n' "${WORK}/update-started" >"${WORK}/slow-brew"
+chmod +x "${WORK}/slow-brew"
+{
+  printf 'source %q\n' "${HERE}/../payload/opt/brewau/libexec/common.sh"
+  echo 'brewau_load_config() { :; }'
+  printf 'BREWAU_FORBIDDEN_TAPS_CACHED=1\nHOMEBREW_BIN=%q\n' "${WORK}/slow-brew"
+} >"${WORK}/service-common.sh"
+{
+  echo 'trap "echo cleaned" EXIT'
+  sed -n '/^brew_as_service() {/,/^}/p' "${HERE}/../payload/opt/brewau/libexec/brewau-setup" |
+    sed -e 's#/usr/bin/sudo -n -u "${BREWAU_USER}" ##' -e "s#/opt/brewau/libexec/common.sh#${WORK}/service-common.sh#"
+  printf 'update_rc=0\nbrew_as_service update >/dev/null || update_rc=$?\necho "went on with ${update_rc}"\n'
+} >"${WORK}/update.sh"
+check 0 "$(grep -c 'sudo\|/opt/brewau' "${WORK}/update.sh")" "the self-update fixture leaves the installed brewau alone"
+/usr/bin/perl -e 'setpgrp(0, 0); $SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV' /bin/bash "${WORK}/update.sh" >"${WORK}/update.out" 2>&1 &
+updating=$!
+for ((i = 0; i < 200; i++)); do [[ -e "${WORK}/update-started" ]] && break; sleep 0.05; done
+kill -s INT -- "-${updating}"
+rc=0
+wait "${updating}" 2>/dev/null || rc=$?
+check "130 cleaned" "${rc} $(cat "${WORK}/update.out")" "Ctrl-C during brew update ends the script, after its EXIT trap"
 
 # --- brewau_self_update_running -------------------------------------------------
 BREWAU_SELF_UPDATE_MARKER="${WORK}/self-update.pid"

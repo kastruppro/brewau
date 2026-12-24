@@ -1247,11 +1247,18 @@ brewau_brew_worker() {
     exit(cancelled() ? 0 : 1) unless @command;
     exit 130 if cancelled();
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
-    my $stop = 0;
+    my ($stop, $signal, $group) = (0);
+    # Bash goes on with its next step after a command that catches Ctrl-C and only exits.
+    sub end_by_signal {
+      return unless $signal;
+      unlink $group if defined $group;
+      $SIG{$signal} = "DEFAULT";
+      kill($signal, $$);
+    }
     local $SIG{TERM} = sub { $stop = 143 };
     # Ctrl-C or a closed terminal does not reach brew, which gets its own group below.
     for my $name (qw(INT HUP QUIT)) {
-      $SIG{$name} = sub { $stop = 143 } unless ($SIG{$name} || "") eq "IGNORE";
+      $SIG{$name} = sub { $stop = 143; $signal = $name } unless ($SIG{$name} || "") eq "IGNORE";
     }
     pipe(my $ready, my $start) or die "brewau: could not prepare brew: $!\n";
     my $pid = fork();
@@ -1265,7 +1272,6 @@ brewau_brew_worker() {
       exec { $command[0] } @command or die "brewau: could not execute brew: $!\n";
     }
     close($ready);
-    my $group;
     END { unlink $group if defined $group }
     my $registered = defined setpgid($pid, $pid);
     if ($registered && length($op)) {
@@ -1282,6 +1288,7 @@ brewau_brew_worker() {
     close($start);
     if (!$started) {
       waitpid($pid, 0);
+      end_by_signal();
       exit($stop || 1);
     }
     while (!$stop) {
@@ -1312,10 +1319,15 @@ brewau_brew_worker() {
       $stop = 125 if $stop == 124 && $forced;
     }
     for (1..20) {
-      exit($stop) if waitpid($pid, WNOHANG) == $pid;
+      if (waitpid($pid, WNOHANG) == $pid) {
+        end_by_signal();
+        exit($stop);
+      }
       sleep(0.1);
     }
-    die "brewau: brew did not exit after KILL\n";
+    warn "brewau: brew did not exit after KILL\n";
+    end_by_signal();
+    exit 1;
   ' -- "$@"
 }
 
@@ -1368,7 +1380,8 @@ brewau_root_cache() {
   fi
   brewau_root_cache_parents "${BREWAU_ROOT_CACHE%/*}" || return 1
   for dir in "${BREWAU_ROOT_CACHE}" "${BREWAU_ROOT_CACHE}/api" "${BREWAU_ROOT_CACHE}/api/internal"; do
-    if [[ "${step}" == init && ! -e "${dir}" && ! -L "${dir}" ]]; then
+    # The parents are checked, so only root can have removed it.
+    if [[ ! -e "${dir}" && ! -L "${dir}" ]]; then
       install -d -o root -g wheel -m 0700 "${dir}" || return 1
     fi
     unsafe="$(find -P "${dir}" -maxdepth 0 \( ! -type d -o ! -user root -o ! -group wheel -o ! -perm 0700 -o -acl \) -print)" || return 1
@@ -1459,6 +1472,8 @@ brewau_preflight_service_cache() (
   # settings and trust decisions in an invocation-specific config directory.
   config="$(mktemp -d "${BREWAU_TMP}/service-config.XXXXXX")" || return 1
   trap 'rm -rf -- "${config}"' EXIT
+  # Bash 3.2 skips the EXIT trap when one of these ends it directly.
+  trap 'exit 1' HUP QUIT
   mkdir "${config}/homebrew" || return 1
   if [[ -f "${owner_config}/brew.env" ]]; then
     # In a UTF-8 locale sed stops at a comment in another encoding.
