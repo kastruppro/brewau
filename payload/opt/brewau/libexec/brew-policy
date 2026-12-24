@@ -158,6 +158,8 @@ check_services() {
 # Validates a full brew command line. Returns non-zero and sets DENY_REASON
 # when the command must not run.
 check_command() {
+  # The caller's locale could let the patterns below match a path or a space.
+  local LC_ALL=C
   # brew.sh moves a leading -v to the end, so `brew -v sh` runs `brew sh -v`.
   # Validate the command line the way brew will see it.
   if [[ "${1:-}" == "-v" && $# -gt 1 ]]; then
@@ -282,7 +284,9 @@ passthrough_env() {
   local out="" name value
   for name in TERM COLUMNS LINES LANG LC_ALL NO_COLOR; do
     value="$(printenv "${name}" 2>/dev/null)" || continue
-    [[ "${value}" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || continue
+    # The values are expanded unquoted. The caller's locale could let [A-Za-z] match a space.
+    # In a subshell, because the loop also reads the caller's LC_ALL.
+    (LC_ALL=C; [[ "${value}" != *[[:space:]]* && "${value}" =~ ^[A-Za-z0-9._@-]{1,64}$ ]]) || continue
     out="${out} ${name}=${value}"
   done
   echo "${out}"

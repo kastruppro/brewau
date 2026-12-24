@@ -528,5 +528,65 @@ else
 fi
 rm -rf "${BREWAU_LOG_DIR}"
 
+# sudo passes on the caller's locale, which decides what [A-Za-z] matches.
+in_locale() {
+  local locale="$1"
+  shift
+  # shellcheck disable=SC2016
+  /usr/bin/env -i PATH="${PATH}" "LANG=${locale}" "$@" /bin/bash -p -c '
+    source "$1" || exit 1
+    ALLOWED_TAPS="acme/tools"
+    shift
+    if [[ $# == 0 ]]; then passthrough_env
+    elif check_command "$@"; then echo allow
+    else echo deny
+    fi' policy "${HERE}/../payload/opt/brewau/libexec/brew-policy" ${LOCALE_ARGS[@]+"${LOCALE_ARGS[@]}"}
+}
+expect_locale() {
+  local want="$1" got
+  shift
+  got="$(in_locale "$@")"
+  if [[ "${got}" == "${want}" ]]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: expected %q, got %q: %q (%q)\n' "${want}" "${got}" "$*" "${LOCALE_ARGS[*]-}"
+  fi
+}
+LOCALE_ARGS=()
+expect_locale " TERM=xterm-256color COLUMNS=120 LINES=40 LANG=da_DK.UTF-8 LC_ALL=en_US.UTF-8 NO_COLOR=1" \
+  da_DK.UTF-8 TERM=xterm-256color COLUMNS=120 LINES=40 LC_ALL=en_US.UTF-8 NO_COLOR=1
+expect_locale " LANG=en_US.UTF-8" en_US.UTF-8 TERM="xterm red"
+expect_locale " LANG=en_US.UTF-8" en_US.UTF-8 TERM=$'xterm\nred'
+if locale -a | grep -Fx kk_KZ.PT154 >/dev/null; then
+  for value in "xterm red" $'xterm\tred' $'xterm\nred' 'xterm;red' 'xterm*'; do
+    expect_locale " LANG=kk_KZ.PT154" kk_KZ.PT154 TERM="${value}"
+    expect_locale " LANG=en_US.UTF-8 LC_ALL=kk_KZ.PT154" en_US.UTF-8 LC_ALL=kk_KZ.PT154 TERM="${value}"
+  done
+  expect_locale " TERM=xterm-256color LANG=kk_KZ.PT154" kk_KZ.PT154 TERM=xterm-256color
+  LOCALE_ARGS=(install wget)
+  expect_locale allow kk_KZ.PT154
+  LOCALE_ARGS=(install acme/tools/thing)
+  expect_locale allow kk_KZ.PT154
+  for value in ./thing.rb /tmp/thing.rb "wget curl" https://example.com/thing.rb; do
+    LOCALE_ARGS=(install "${value}")
+    expect_locale deny kk_KZ.PT154
+  done
+  LOCALE_ARGS=(tap-info "acme/tools other")
+  expect_locale deny kk_KZ.PT154
+else
+  echo "skipped: no kk_KZ.PT154 locale on this Mac"
+fi
+if locale -a | grep -Fx zh_HK.Big5HKSCS >/dev/null; then
+  LOCALE_ARGS=(uninstall BREWAU)
+  expect_locale deny zh_HK.Big5HKSCS
+  LOCALE_ARGS=(tap ACME/tools)
+  expect_locale allow zh_HK.Big5HKSCS
+  # The configured names are lower-cased before check_command runs.
+  if [[ "$(LC_ALL=zh_HK.Big5HKSCS brewau_lower ABC)" == abc ]]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL: brewau_lower follows the caller's locale"; fi
+else
+  echo "skipped: no zh_HK.Big5HKSCS locale on this Mac"
+fi
+
 echo "${PASS} passed, ${FAIL} failed"
 [[ ${FAIL} -eq 0 ]]

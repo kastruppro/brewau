@@ -282,7 +282,7 @@ main() {
       return 1
       ;;
     info | start | stop | restart | kill)
-      if [[ "${formula}" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]] && brewau_service_allowed "${formula}"; then
+      if brewau_plain_formula "${formula}" && brewau_service_allowed "${formula}"; then
         # The user may have started it as their own agent before it was allowed.
         if [[ "${action}" != "info" ]] && user_agent_exists "${formula}"; then
           case "${action}" in
@@ -306,7 +306,7 @@ main() {
       if [[ -n "${name}" && "${action}" =~ ^(start|restart)$ ]] && requires_root "${name}"; then
         echo "brewau: ${name} needs to run as root, and is not in ALLOWED_SERVICES." >&2
         # Only a plain name goes into a command meant for a root shell.
-        if [[ "${formula}" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]]; then
+        if brewau_plain_formula "${formula}"; then
           echo "brewau: an administrator can allow it with: sudo brewau config add ALLOWED_SERVICES ${formula}" >&2
         else
           echo "brewau: an administrator can allow it in ALLOWED_SERVICES: sudo brewau config" >&2

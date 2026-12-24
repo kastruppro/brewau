@@ -101,7 +101,7 @@ brewau_die() {
 }
 
 brewau_lower() {
-  echo "$1" | tr '[:upper:]' '[:lower:]'
+  echo "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 # True if $1 is one of the whitespace-separated words in $2.
@@ -378,6 +378,12 @@ brewau_service_loaded() {
   return 1
 }
 
+# True if $1 is a plain formula name, whatever the caller's locale makes of [A-Za-z].
+brewau_plain_formula() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]]
+}
+
 # Prints the formula that Homebrew service plist $1 belongs to, by its name.
 brewau_service_formula() {
   local name="${1##*/}"
@@ -387,7 +393,7 @@ brewau_service_formula() {
     homebrew.mxcl.?*) name="${name#homebrew.mxcl.}" ;;
     *) return 1 ;;
   esac
-  [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9@._+-]*$ ]] && echo "${name}"
+  brewau_plain_formula "${name}" && echo "${name}"
 }
 
 # Prints, relative to the prefix's var directory, the data directories that

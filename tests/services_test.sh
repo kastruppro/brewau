@@ -116,6 +116,20 @@ check '[[ ${RC} -ne 0 ]]' "is refused"
 check '[[ "${OUT}" == *"allow it with: sudo brewau config add ALLOWED_SERVICES dnsmasq" ]]' "with a command that allows it"
 check '! grep -q "services start" "${CALLS}"' "and never started"
 
+if locale -a | grep -Fx kk_KZ.PT154 >/dev/null; then
+  scenario "a name that is only plain in the caller's locale" ""
+  OUT="$(LC_ALL=kk_KZ.PT154; requires_root() { :; }; main services start "dns masq" 2>&1 >/dev/null)"
+  check '[[ "${OUT}" == *"needs to run as root"* ]]' "is refused"
+  check '[[ "${OUT}" != *"config add"* && "${OUT}" == *"sudo brewau config" ]]' "and not put in a command for an administrator"
+  check '! (LC_ALL=kk_KZ.PT154; brewau_service_formula "/x/homebrew.mxcl.dns masq.plist")' "nor taken from the name of an agent"
+  check '[[ "$(LC_ALL=kk_KZ.PT154; brewau_service_formula /x/homebrew.mxcl.dnsmasq.plist)" == dnsmasq ]]' "while a plain name is"
+  scenario "an allowed service in that locale" "tailscale"
+  (LC_ALL=kk_KZ.PT154; main services start tailscale >/dev/null 2>&1)
+  check 'called "system start tailscale"' "still goes to the system"
+else
+  echo "skipped: no kk_KZ.PT154 locale on this Mac"
+fi
+
 scenario "run is refused" "tailscale"
 RC=0
 main services run redis >/dev/null 2>&1 || RC=$?
