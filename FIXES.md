@@ -279,6 +279,17 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
   the installer, through `sudo` and by launchd: all of brewau's root processes had root as their
   real user too, except the waiting `sudo` itself, which never has a staged app's path in its
   arguments.
+- [x] `restore_apps` could start in a staging directory that a lock step was still working in. It
+  looked for tools with that path in their arguments, but the shell between two tools does not have
+  it, so a step that went on after the holder of the operation lock was killed was mostly missed. In
+  tests with a step still running, restore went ahead in 6 of 6 runs, and in 2 of them the app or the
+  staging directory was not as it should be afterwards. New in 0.10.3 like `restore_apps` itself,
+  never released. The directory now has a lock of its own, which the shell and every tool it starts
+  hold (`brewau_lock_staging`): in the same test the app was left alone in 26 of 26 runs. With the
+  shell killed and only a child alive, restore went ahead in 30 of 30 runs before and in none of 30
+  now. The process check stays for directories without a lock file.
+- [x] Nothing tested that this process check also needs the effective user (`-u`). It does now.
+- [x] The search in a user's plist during uninstall (`restore_services`) runs under `LC_ALL=C` too.
 
 Reviewed on a frozen snapshot across the audit and both fix rounds, with each finding checked in
 the code before it was fixed. Full shell suite and lint queued on `55dac76`.

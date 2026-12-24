@@ -99,8 +99,8 @@ reported again as new bugs. Add evidence when an entry changes.
   above). Corrected on 2026-12-24: the setup and doctor searches for processes, the search in
   `brewau_service_var_dirs`, the `grep` over `upgrade.log` in `brewau doctor`, and in
   `brewau-services` both `grep`s for the prefix's var directory (config and plist) and the
-  `sort -u` over the data directories. Checked on macOS 27.3. Looked at then and deliberately left
-  alone:
+  `sort -u` over the data directories, and the `grep` over a user's plist in `restore_services`.
+  Checked on macOS 27.3. Looked at then and deliberately left alone:
   - `pgrep`/`pkill -u _brewau` without a pattern: no regex.
   - The search for a running `protect` in `brewau stop` compares `awk` fields with `==`, and the
     `ps ... comm=` checks use bash globs. Neither fails on invalid bytes.
@@ -114,19 +114,39 @@ reported again as new bugs. Add evidence when an entry changes.
     `brewau setup-shell` and `brewau config`, which leave a file that is not UTF-8 unchanged and
     say so.
 
-- **`restore_apps` looks for root's processes with both `-u` and `-U`; keep both.** `-U` (real user)
-  leaves out set-uid root programs that an ordinary user started: root is their effective user
-  only, and that user picks their arguments. `-u` (effective user) leaves out what root started but
-  now runs as someone else, which cannot get into the staging directory anyway. No real holder is
-  missed: only `brewau_lock_app` and `restore_apps` work on an `app-copy.*` directory, always in a
-  shell whose real user is root, and the tools they start inherit that. A waiting `sudo` keeps its
-  caller as real user, but never has that path in its arguments; a new `sudo` call that does would
-  break this. An administrator's own `sudo mv` on that path is found through the `mv` it starts.
-  Checked on a clean macOS 27.3 VM, 2026-12-24, with brewau started by the installer, through `sudo`
-  and by launchd. `brewau doctor` goes by the real user (`ruser`) for the same reason. The check for
-  a running Homebrew keeps `-u` alone: it looks for the prefix owner's processes. `brewau stop` still
-  looks for `protect` by effective user, so a user can make it refuse; it fails closed and gives no
-  access.
+- **A staging directory (`app-copy.*`) is locked by whoever works in it** (`brewau_lock_staging`, a
+  `flock` on `lock` in the directory, on descriptor 9). `brewau_lock_app` takes it before it moves
+  the app, `restore_apps` before it touches the directory. The tools they start inherit the
+  descriptor, so the lock covers a living holder in every step of the work, also between two tools
+  and when only the shell was killed. Take it in the shell that does the work: `sudo` closes the
+  descriptor. A new tool that closes inherited descriptors and works on after the shell has ended
+  would not be covered. An administrator's own `sudo mv` in the directory does not take the lock.
+  Checked in /bin/bash 3.2, 2026-12-24.
+
+- **The `pgrep` check in `restore_apps` only covers directories without a lock file**, which older
+  versions left. It is a fallback with a known limit: it sees a tool that has the path in its
+  arguments, not the shell that runs between two tools, so it can miss a holder that is still at
+  work. Do not remove it, and do not report that limit as new. It needs both `-u` and `-U`: `-U`
+  (real user) leaves out set-uid root programs that an ordinary user started, whose arguments that
+  user picks; `-u` (effective user) leaves out what root started but now runs as someone else, which
+  cannot get into the directory anyway. `-U 0` relies on sudo's default (`stay_setuid` not set). If
+  an administrator sets `Defaults stay_setuid`, tools started through `sudo` keep `_brewau` as their
+  real user and the fallback misses them; directories with a lock file are not affected.
+
+- **Known limits of related checks** (review of `c1f61bc`, 2026-12-24), left as they are:
+  - `brewau doctor` goes by the real user (`ruser`) when it looks for a lock holder, not by both. It
+    also counts `_brewau`, so a member of `brewau_users` can hide the warning about a staged app with
+    the arguments of an allowed `brew` command. It is only a warning; `restore_apps` is not affected.
+  - The Git check in `brewau doctor` runs before its search for lock files, so a Git that starts in
+    between can have its lock listed. The message asks to confirm that no Git is running. If the
+    check fails, doctor says so but does not count it as an error.
+  - The `sed` that escapes the path for the `pgrep` fallback runs in the caller's locale. The path is
+    brewau's own, and an empty pattern makes `pgrep` fail, which counts as in use.
+  - `relocate_agent` treats a plist it cannot read as one with nothing to relocate. It runs as the
+    user, on the user's own files.
+  - The check for a running Homebrew uses `-u` alone: it looks for the prefix owner's processes.
+    `brewau stop` looks for `protect` by effective user, so a user can make it refuse; it fails
+    closed and gives no access.
 
 - **A manual self-update ignores interrupt signals once it starts** (0.10.3). The menu bar app's
   self-update, like `protect`, ignores INT, TERM, HUP, QUIT and TSTP after it begins, and tells the

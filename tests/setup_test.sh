@@ -270,7 +270,7 @@ kill_at() (
   }
   main="$(exec /bin/sh -c 'echo $PPID')"
   # Between two commands that change nothing a kill makes no difference.
-  local changes='^(/bin/)?(mv|rm|cp|mkdir|rmdir|touch|chmod|mktemp|ditto|printf .*>)'
+  local changes='^(/bin/)?(mv|rm|cp|mkdir|rmdir|touch|chmod|mktemp|ditto|exec|printf .*>)'
   next_step() {
     [[ "${BASH_COMMAND}" =~ ${changes} ]] || return 0
     kill_step=$((kill_step + 1))
@@ -355,9 +355,59 @@ check "1 gone unmarked 4 yes" "$? $(lost_state) $([[ -d "${WORK}/planted/old/Los
   "symlinks, writable staging directories and other names are left alone"
 rm -rf "${WORK}/planted"
 
-# A process that still works on the staged app means it is not a leftover.
+# A lock step that lives on after its shell was killed, here as a child without the staging path in
+# its arguments: nothing shows in a process list that it still works there, as between two tools.
+orphaned() (
+  BREWAU_STAGING_DIR="${STAGED}"
+  brewau_app_team() { return 1; }
+  ditto() {
+    /usr/bin/perl -e 'kill "KILL", getppid; open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep 60' "${WORK}/survivor"
+  }
+  "$@"
+)
+survivor() {
+  local i
+  for ((i = 0; i < 200; i++)); do [[ -s "${WORK}/survivor" ]] && break; sleep 0.05; done
+  survivor_pid="$(cat "${WORK}/survivor")"
+  /bin/rm -f "${WORK}/survivor"
+  kill -0 "${survivor_pid}"
+}
+# It is not this shell's child, so wait cannot be used.
+end_survivor() {
+  local i
+  kill "${survivor_pid}"
+  for ((i = 0; i < 200; i++)); do kill -0 "${survivor_pid}" 2>/dev/null || return 0; sleep 0.05; done
+}
+staged_app
+orphaned brewau_lock_app "${BREWAU_APPDIR}/Lost.app" >/dev/null 2>&1
+survivor
+check "0 gone unmarked 1" "$? $(lost_state)" "the shell that locks an app is dead, what it started is not"
+got="$(MOCK_TEAM=TEAM1 restore_fixture 2>&1)"
+check "1 gone unmarked 1 yes" "$? $(lost_state) $([[ "${got}" == *"another process still uses ${STAGED}/app-copy."* ]] && echo yes || echo "${got}")" \
+  "an app is left alone while anything that a killed lock step started still lives"
+end_survivor
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "and restored once that has ended"
+# The same for a restore that was killed, also in a directory of an older version, without a lock file.
+older_staging() { staged_app; interrupted_lock ditto 2>/dev/null; /bin/rm -f "${STAGED}"/app-copy.*/lock; }
+older_staging
+orphaned restore_apps >/dev/null 2>&1
+survivor
+restore_fixture >/dev/null 2>&1
+check "1 gone untrusted 1" "$? $(lost_state)" "a restore leaves alone what a killed restore still works on"
+end_survivor
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "and finishes its work once that has ended"
 staged_app
 interrupted_lock ditto 2>/dev/null
+/bin/rm -f "${STAGED}"/app-copy.*/lock
+mkdir "$(echo "${STAGED}"/app-copy.*)/lock"
+got="$(restore_fixture 2>&1)"
+check "1 gone unmarked 1 yes" "$? $(lost_state) $([[ "${got}" == *"could not lock ${STAGED}/app-copy."* ]] && echo yes || echo "${got}")" \
+  "an app is left alone if its staging directory cannot be locked"
+
+# Older versions left no lock file. There, a process with the path in its arguments means it is not a leftover.
+older_staging
 /usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
 sleep 0.3
 restore_fixture >/dev/null 2>&1
@@ -375,8 +425,7 @@ running() {
     sleep 0.05
   done
 }
-staged_app
-interrupted_lock ditto 2>/dev/null
+older_staging
 bad_argv & bad_argv_pid=$!
 /usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
 running "${bad_argv_pid}" "perl -e sleep 30"
@@ -392,8 +441,7 @@ check "yes" "$(kill -0 "${bad_argv_pid}" 2>/dev/null && echo yes)" "while it was
 kill "${bad_argv_pid}" 2>/dev/null
 wait "${bad_argv_pid}" 2>/dev/null
 # Only exit status 1 means that no process was found.
-staged_app
-interrupted_lock ditto 2>/dev/null
+older_staging
 got="$(pgrep() { return 3; }; restore_fixture 2>&1)"
 check "1 gone unmarked 1" "$? $(lost_state)" "an app is left alone if the processes cannot be checked"
 check "yes" "$([[ "${got}" == *"could not check whether a process still uses ${STAGED}/app-copy."*"(pgrep exit 3)"* ]] && echo yes || echo "${got}")" \
@@ -411,10 +459,17 @@ got="$(
 check "original unmarked 0" "${got}" "another user's process cannot block a restore, not even a set-uid one"
 kill "${staging_pid}" 2>/dev/null
 wait "${staging_pid}" 2>/dev/null
+# Without the mock, top has the real user that is searched for, but not the effective one.
+older_staging
+(exec -a "$(echo "${STAGED}"/app-copy.*)/" /usr/bin/top -l 0 -s 100) >/dev/null 2>&1 & staging_pid=$!
+running "${staging_pid}" "/app-copy."
+MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "nor can one that only has the right real user"
+kill "${staging_pid}" 2>/dev/null
+wait "${staging_pid}" 2>/dev/null
 plain_staged="${STAGED}"
 STAGED="${WORK}/sta+ged(1)"
-staged_app
-interrupted_lock ditto 2>/dev/null
+older_staging
 /usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
 sleep 0.3
 restore_fixture >/dev/null 2>&1

@@ -82,10 +82,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   that are not UTF-8.
 - `brew services` handles a service's config file that is not UTF-8: it finds the data directories
   in it, still names old data and missing directories, and gives the service its own copy.
-- The new check for a process that still uses a staged app, and the one in `brewau doctor`, only
-  count processes that root (or `_brewau`) started. Before, any user could keep `sudo brewau repair`
-  from putting an app back, or hide the warning about it, with a set-uid program. This gave no
-  access to anything, and neither check was in 0.10.2 or earlier.
+- `sudo brewau repair` and uninstall leave an app in staging alone for as long as anything that an
+  interrupted run started is still working on it, also when only part of that run was killed. The
+  staging directory is now locked while it is in use. Without that, repair could start on top of the
+  unfinished work, which could leave an extra file in the app and break its signature. Putting apps
+  back is new in 0.10.3, so no released version had this error.
+- For apps that a version without this lock left in staging, repair looks for a process that still
+  uses them. That check, and the one in `brewau doctor`, only count processes that root (or
+  `_brewau`) started, so another user's program cannot keep an app from being put back.
 
 ### Security
 

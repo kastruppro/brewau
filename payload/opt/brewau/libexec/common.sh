@@ -983,18 +983,32 @@ brewau_lock_app() {
   tmp="$(mktemp -d "${BREWAU_STAGING_DIR}/app-copy.XXXXXX")" || return 1
   # With uchg (which its owner may set), not even root can move it.
   /usr/bin/chflags -h nouchg,nouappnd "${app}" 2>/dev/null
-  if mkdir "${tmp}/old" "${tmp}/new" && printf '%s' "${app}" >"${tmp}/app" && mv -h "${app}" "${tmp}/old/"; then
+  if brewau_lock_staging "${tmp}" && mkdir "${tmp}/old" "${tmp}/new" && printf '%s' "${app}" >"${tmp}/app" && mv -h "${app}" "${tmp}/old/"; then
     brewau_finish_lock_app "${tmp}" "${app}" || result=1
   else
     result=1
   fi
   brewau_drop_staging "${tmp}" || result=1
+  exec 9>&-
   return "${result}"
+}
+
+# Marks staging directory $1 as in use through a lock on descriptor 9. Every
+# tool this shell starts inherits it, so it is held until the last of them has
+# ended, also if the shell itself is killed. Take it in the shell that does the
+# work: sudo closes the descriptor. Returns 75 if someone else holds the lock.
+brewau_lock_staging() {
+  exec 9>>"$1/lock" || return 1
+  /usr/bin/env -i /usr/bin/perl -MFcntl=:flock -e '
+    open(my $lock, ">>&=", 9) or exit 1;
+    flock($lock, LOCK_EX | LOCK_NB) or exit($!{EWOULDBLOCK} ? 75 : 1);
+  '
 }
 
 # The rest of brewau_lock_app, once app $2 is in staging directory $1; also
 # finishes a run that was killed (see restore_apps in brewau-setup). At every
 # step the whole app is in its place or in old/. What is in staging:
+#   lock    held while anyone works here (see brewau_lock_staging)
 #   app     the app's path
 #   old/    the original
 #   new/    the fresh copy; complete once "copied" exists
