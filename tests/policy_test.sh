@@ -81,11 +81,12 @@ expect allow --help install
 expect allow -v help install
 expect deny help firefox
 expect deny help --cask firefox
-expect deny help php-switcher 8.4
-expect deny help gem install x
-expect deny --help php-switcher 8.4
-expect deny -h php-switcher 8.4
-expect deny -v help php-switcher 8.4
+# A name the policy does not know must not reach Homebrew's external-command lookup.
+expect deny help not-a-command arg
+expect deny help not-a-command install x
+expect deny --help not-a-command arg
+expect deny -h not-a-command arg
+expect deny -v help not-a-command arg
 expect deny help install wget
 expect deny commands somename
 expect deny commands install
