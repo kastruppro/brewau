@@ -310,7 +310,8 @@ doctor_sudoers() {
 
 # A killed run can leave an app in staging, away from its place. A running one
 # does too, for a moment, but holds a lock. Users cannot open the lock files, so
-# also look for the program that holds one.
+# also look for the program that holds one. By real user: a set-uid program that
+# someone else started has root as its effective user.
 doctor_staged_apps() {
   local dir dirs=() app token target rc=0
   for dir in "${BREWAU_STAGING_DIR}"/app-copy.??????; do
@@ -319,7 +320,7 @@ doctor_staged_apps() {
   [[ ${#dirs[@]} -gt 0 ]] || return 0
   stop_lock_free || rc=$?
   [[ ${rc} -ne 75 ]] || return 0
-  if ps -axww -o user=,command= | LC_ALL=C awk -v user="${BREWAU_USER}" '($1 == "root" || $1 == user) &&
+  if ps -axww -o ruser=,command= | LC_ALL=C awk -v user="${BREWAU_USER}" '($1 == "root" || $1 == user) &&
     /operation[.]lock|[.]brewau-setup[.]lock|brewau-agen[t] / { found = 1 } END { exit !found }'; then return 0; fi
   for dir in "${dirs[@]}"; do
     # Finished meanwhile.
@@ -381,7 +382,7 @@ doctor_app_protection() {
   if [[ ! -e "${BREWAU_STATE_DIR}/last-result.json" ]]; then
     local legacy
     legacy="$(tail -n 500 "${BREWAU_LOG_DIR}/upgrade.log" 2>/dev/null |
-      grep -E 'Operation not permitted|could not take ownership|could not protect|could not pin')"
+      LC_ALL=C grep -E 'Operation not permitted|could not take ownership|could not protect|could not pin')"
     [[ -z "${legacy}" ]] || bad "app protection warnings (no result state yet): ${legacy}"
   fi
 }
@@ -428,8 +429,13 @@ doctor_language_prefixes() {
 }
 
 doctor_git_locks() {
-  local locks
-  LC_ALL=C pgrep -x 'git(-.*)?' >/dev/null 2>&1 && return 0
+  local locks rc=0
+  # Only exit status 1 means that no Git was found.
+  LC_ALL=C pgrep -x 'git(-.*)?' >/dev/null 2>&1 || rc=$?
+  if [[ ${rc} -ne 1 ]]; then
+    [[ ${rc} -eq 0 ]] || note "could not check whether Git is running (pgrep exit ${rc}), so Git lock files were not checked"
+    return 0
+  fi
   locks="$(brewau_git_locks)" || return 0
   [[ -n "${locks}" ]] || return 0
   bad "Git lock files remain with no Git process running:"

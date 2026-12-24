@@ -367,28 +367,50 @@ wait "${staging_pid}" 2>/dev/null
 # One process whose arguments are not valid UTF-8 makes pgrep -f give up in a UTF-8 locale.
 bad_argv() { exec /usr/bin/perl -e 'sleep 30' "$(printf '\xff\xfe')"; }
 in_utf8() ( unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; "$@" )
+# Waits until background process $1 runs a command line with $2 in it.
+running() {
+  local i
+  for ((i = 0; i < 200; i++)); do
+    [[ "$(ps -ww -o command= -p "$1")" == *"$2"* ]] && return
+    sleep 0.05
+  done
+}
 staged_app
 interrupted_lock ditto 2>/dev/null
 bad_argv & bad_argv_pid=$!
 /usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
-sleep 0.3
+running "${bad_argv_pid}" "perl -e sleep 30"
+running "${staging_pid}" /old/Lost.app
 in_utf8 restore_fixture >/dev/null 2>&1
 check "1 gone unmarked 1" "$? $(lost_state)" "also while another process has arguments that are not UTF-8"
-kill "${staging_pid}" "${bad_argv_pid}" 2>/dev/null
-wait "${staging_pid}" "${bad_argv_pid}" 2>/dev/null
+kill "${staging_pid}" 2>/dev/null
+wait "${staging_pid}" 2>/dev/null
+# Without the C locale the search would fail, and nobody could restore anything.
+MOCK_TEAM=TEAM1 in_utf8 restore_fixture >/dev/null 2>&1
+check "0 original unmarked 0" "$? $(lost_state)" "such a process alone does not keep an app from being restored"
+check "yes" "$(kill -0 "${bad_argv_pid}" 2>/dev/null && echo yes)" "while it was running"
+kill "${bad_argv_pid}" 2>/dev/null
+wait "${bad_argv_pid}" 2>/dev/null
 # Only exit status 1 means that no process was found.
+staged_app
+interrupted_lock ditto 2>/dev/null
 got="$(pgrep() { return 3; }; restore_fixture 2>&1)"
 check "1 gone unmarked 1" "$? $(lost_state)" "an app is left alone if the processes cannot be checked"
 check "yes" "$([[ "${got}" == *"could not check whether a process still uses ${STAGED}/app-copy."*"(pgrep exit 3)"* ]] && echo yes || echo "${got}")" \
   "and the log says so"
-# Any user can put that path in a command line; only root's processes count (here: this user's).
+# Any user can put that path in a command line, also in that of a set-uid root program such as top.
+(exec -a "$(echo "${STAGED}"/app-copy.*)/" /usr/bin/top -l 0 -s 100) >/dev/null 2>&1 & staging_pid=$!
+running "${staging_pid}" "/app-copy."
+check "0" "$(ps -o uid= -p "${staging_pid}" | tr -d ' ')" "top runs as root for this user"
 got="$(
-  pgrep() { printf '%s\n' "$*" >"${WORK}/pgrep-args"; return 1; }
+  # Searches as root would: for user 0 instead of this one.
+  pgrep() { /usr/bin/pgrep "${@/#$(id -u)/0}"; }
   MOCK_TEAM=TEAM1 restore_fixture >/dev/null 2>&1
   lost_state
 )"
-check "original unmarked 0 yes" "${got} $(grep -q -- "^-u $(id -u) -f " "${WORK}/pgrep-args" && echo yes || cat "${WORK}/pgrep-args")" \
-  "another user's process cannot block a restore"
+check "original unmarked 0" "${got}" "another user's process cannot block a restore, not even a set-uid one"
+kill "${staging_pid}" 2>/dev/null
+wait "${staging_pid}" 2>/dev/null
 plain_staged="${STAGED}"
 STAGED="${WORK}/sta+ged(1)"
 staged_app

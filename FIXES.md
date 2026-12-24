@@ -257,6 +257,28 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
   the holder of a lock (new in 0.10.3), and the search for data directories in a service's config
   (0.10.2 and earlier), where one line that is not UTF-8 made `sed` stop and the rest was skipped.
   All run under `LC_ALL=C`. What was left as it is, and why: REVIEW-NOTES.md.
+- [x] The previous fix let raw bytes from a service's config through to a `sort -u` in the caller's
+  locale, which then failed and lost the whole list: `brew services start` no longer mentioned old
+  data or missing directories. An error of the fix itself, never released. The search for the
+  prefix in that config (0.10.2 and earlier) missed a path after an invalid byte on the same line,
+  so the service got no copy of its config. Both, and the same search in the plist, now run under
+  `LC_ALL=C`.
+- [x] The Git check in `brewau doctor` still read any failure of `pgrep` as “no Git running”, and
+  called lock files stale. Only exit 1 counts as that now; otherwise it says that it could not check.
+- [x] The fallback for older logs in `brewau doctor` missed a warning after an invalid byte on the
+  same line (0.10.2 and earlier). It runs under `LC_ALL=C`.
+- [x] Nothing tested the C locale in `restore_apps` by itself: without it the check failed closed,
+  and the test passed. It now also requires that a process with invalid bytes does not keep an app
+  from being restored.
+- [x] The check in `restore_apps` looked at the effective user, so it also counted a set-uid root
+  program that an ordinary user had started, with arguments of their choice. Any user could keep
+  repair from putting an app back; the comment and a test said otherwise. It failed closed and gave
+  no access. The check for a lock holder in `brewau doctor` could be misled the same way, which hid
+  the warning. This was there before the locale fix, but both checks are new in 0.10.3. They now go
+  by the real user (`restore_apps` by both). Checked on a clean macOS 27.3 VM with brewau started by
+  the installer, through `sudo` and by launchd: all of brewau's root processes had root as their
+  real user too, except the waiting `sudo` itself, which never has a staged app's path in its
+  arguments.
 
 Reviewed on a frozen snapshot across the audit and both fix rounds, with each finding checked in
 the code before it was fixed. Full shell suite and lint queued on `55dac76`.

@@ -89,22 +89,44 @@ reported again as new bugs. Add evidence when an entry changes.
   as a locale escalation.
 
 - **Searches in text from other processes, files or plists run under `LC_ALL=C`, per call.** In a
-  UTF-8 locale `pgrep`, `sed`, `tr` and a regex in `awk` stop with an error at the first invalid
-  byte, and `cut` drops the line with exit 0. This holds for `pgrep`/`pkill` with a pattern (without
-  `-f` too) and for any other regex over such text. Only exit 1 from `pgrep` means “none found”; a
-  check that protects something must treat every other failure as “found”. Never a global export
-  (see above). Checked on macOS 27.3, 2026-12-24. Looked at then and deliberately left alone:
+  UTF-8 locale `pgrep`, `sed`, `sort`, `tr` and a regex in `awk` stop with an error at an invalid
+  byte (`sort` without printing anything), `cut` drops the line with exit 0, and `grep`, with `-F`
+  too, misses a match that comes after such a byte on the same line. This holds for `pgrep`/`pkill`
+  with a pattern (without `-f` if the byte is in the process's own name) and for any other regex
+  over such text. A command that gets the output of one run under `LC_ALL=C` needs it too: that was
+  missed for the `sort` in `brewau-services`. Only exit 1 from `pgrep` means “none found”; a check
+  that protects something must treat every other failure as “found”. Never a global export (see
+  above). Corrected on 2026-12-24: the setup and doctor searches for processes, the search in
+  `brewau_service_var_dirs`, the `grep` over `upgrade.log` in `brewau doctor`, and in
+  `brewau-services` both `grep`s for the prefix's var directory (config and plist) and the
+  `sort -u` over the data directories. Checked on macOS 27.3. Looked at then and deliberately left
+  alone:
   - `pgrep`/`pkill -u _brewau` without a pattern: no regex.
   - The search for a running `protect` in `brewau stop` compares `awk` fields with `==`, and the
     `ps ... comm=` checks use bash globs. Neither fails on invalid bytes.
-  - `grep` over `launchctl print`, logs, ACLs and shell profiles still finds the matches on valid
-    lines, and what is searched for is on a line of its own.
+  - `grep` over `launchctl print` and ACLs: nothing foreign comes before what is searched for on
+    the same line, and invalid bytes on other lines do not matter. In a shell profile the only cost
+    of a miss is that `brewau setup-shell` leaves that line as it is. This does not hold for logs.
   - Paths, app names and `ls -le` output: APFS refuses file names that are not UTF-8. Text from
     `plutil` is always UTF-8. Cask tokens and brewau's own state files are ASCII.
   - These fail closed or with a message: the Team ID from `codesign` and `pkgutil` (no ID means not
     trusted), the sudoers check in `brewau doctor` (reports the file as unread), and
     `brewau setup-shell` and `brewau config`, which leave a file that is not UTF-8 unchanged and
     say so.
+
+- **`restore_apps` looks for root's processes with both `-u` and `-U`; keep both.** `-U` (real user)
+  leaves out set-uid root programs that an ordinary user started: root is their effective user
+  only, and that user picks their arguments. `-u` (effective user) leaves out what root started but
+  now runs as someone else, which cannot get into the staging directory anyway. No real holder is
+  missed: only `brewau_lock_app` and `restore_apps` work on an `app-copy.*` directory, always in a
+  shell whose real user is root, and the tools they start inherit that. A waiting `sudo` keeps its
+  caller as real user, but never has that path in its arguments; a new `sudo` call that does would
+  break this. An administrator's own `sudo mv` on that path is found through the `mv` it starts.
+  Checked on a clean macOS 27.3 VM, 2026-12-24, with brewau started by the installer, through `sudo`
+  and by launchd. `brewau doctor` goes by the real user (`ruser`) for the same reason. The check for
+  a running Homebrew keeps `-u` alone: it looks for the prefix owner's processes. `brewau stop` still
+  looks for `protect` by effective user, so a user can make it refuse; it fails closed and gives no
+  access.
 
 - **A manual self-update ignores interrupt signals once it starts** (0.10.3). The menu bar app's
   self-update, like `protect`, ignores INT, TERM, HUP, QUIT and TSTP after it begins, and tells the

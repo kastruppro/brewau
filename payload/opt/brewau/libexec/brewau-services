@@ -73,7 +73,7 @@ prepare_agent() {
   # Config files the service is given as arguments.
   while IFS= read -r path; do
     path="${path#*=}"
-    [[ "${path}" == "${HOMEBREW_PREFIX_PATH}/etc/"* && -f "${path}" ]] && grep -qF "${PREFIX_VAR}" "${path}" 2>/dev/null &&
+    [[ "${path}" == "${HOMEBREW_PREFIX_PATH}/etc/"* && -f "${path}" ]] && LC_ALL=C grep -qF "${PREFIX_VAR}" "${path}" 2>/dev/null &&
       configs="${configs}${path}"$'\n'
   done < <(brewau_plist_strings "${plist}")
   while IFS= read -r path; do
@@ -113,7 +113,7 @@ prepare_agent() {
       path="${path#*=}"
       [[ "${path}" == "${BREWAU_USER_VAR}"/* ]] && echo "${path#"${BREWAU_USER_VAR}"}"
     done
-  } | sort -u)
+  } | LC_ALL=C sort -u)
 
   echo "brewau: ${formula} runs as $(id -un); its files from ${PREFIX_VAR} are in ${BREWAU_USER_VAR}"
   if [[ -n "${copies}" ]]; then
@@ -196,7 +196,7 @@ start_agent() {
 relocate_agent() {
   local plist="$1" label
   local formula
-  [[ -f "${plist}" ]] && grep -qF "${PREFIX_VAR}" "${plist}" || return 2
+  [[ -f "${plist}" ]] && LC_ALL=C grep -qF "${PREFIX_VAR}" "${plist}" || return 2
   label="$(plutil -extract Label raw -o - "${plist}" 2>/dev/null)" || return 2
   formula="$(brewau_service_formula "${plist}")" || return 2
   launchctl bootout "gui/$(id -u)/${label}" 2>/dev/null

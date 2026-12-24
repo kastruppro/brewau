@@ -230,6 +230,20 @@ write_agent redis "${PREFIX_VAR}/redis" "${WORK}/prefix/etc/redis.conf"
 main services restart redis >/dev/null 2>&1
 check '[[ "$(cat "${COPY}")" == "dir /edited" ]]' "a copy the user edited is kept"
 
+scenario "config that is not UTF-8" ""
+mkdir -p "${PREFIX_VAR}/latin1-old" "${WORK}/prefix/opt/latin1"
+printf '"bl\xe5" = %s/latin1-old\n"log" = %s/bl\xe5\n"new" = %s/latin1-new\n' "${PREFIX_VAR}" "${PREFIX_VAR}" "${PREFIX_VAR}" >"${WORK}/prefix/etc/latin1.conf"
+write_agent latin1 "${PREFIX_VAR}/latin1" "${WORK}/prefix/etc/latin1.conf"
+cp "${LAUNCH_AGENTS}/homebrew.mxcl.latin1.plist" "${WORK}/prefix/opt/latin1/"
+OUTPUT="$(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; main services start latin1 2>&1)"
+check '[[ "${OUTPUT}" == *"sudo brewau move-service-data $(id -un) latin1"* ]]' "says that there is data from before brewau"
+check '[[ "${OUTPUT}" == *"do not exist yet"*"${BREWAU_USER_VAR}/latin1-new"* ]]' "names the missing directory"
+printf '"bl\xe5" = %s/latin1-old\n' "${PREFIX_VAR}" >"${WORK}/prefix/etc/latin1.conf"
+rm -rf "${BREWAU_USER_DIR:?}/etc"
+write_agent latin1 "${PREFIX_VAR}/latin1" "${WORK}/prefix/etc/latin1.conf"
+(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; main services restart latin1 >/dev/null 2>&1)
+check 'printf "\"bl\\xe5\" = %s/latin1-old\n" "${BREWAU_USER_VAR_LINK}" | cmp -s - "${BREWAU_USER_DIR}/etc/latin1.conf"' "and gives the service its own copy of the config"
+
 # --- starting from the keg's plist -------------------------------------------
 scenario "start from the keg" ""
 mkdir -p "${WORK}/prefix/opt/memcached"

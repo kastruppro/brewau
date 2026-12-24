@@ -488,13 +488,15 @@ restore_apps() {
       result=1
       continue
     fi
-    # The locks are released if only their holder was killed. Only root's
-    # processes: anyone can put this path in a command line.
+    # The locks are released if only their holder was killed, so look for a tool that
+    # still works on this path. Root must be both its effective user (-u), or it could
+    # not get into this directory, and its real user (-U): anyone can start a set-uid
+    # root program with this path in its arguments, but its real user is still theirs.
     pattern="$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"${tmp}/")"
     # In a UTF-8 locale one process with other bytes in its arguments makes pgrep fail.
     # Only exit status 1 means that nothing was found.
     rc=0
-    LC_ALL=C pgrep -u "$(id -u)" -f -- "${pattern}" >/dev/null 2>&1 || rc=$?
+    LC_ALL=C pgrep -u "$(id -u)" -U "$(id -u)" -f -- "${pattern}" >/dev/null 2>&1 || rc=$?
     if [[ ${rc} -ne 1 ]]; then
       if [[ ${rc} -eq 0 ]]; then
         log "WARNING: another process still uses ${tmp}; leaving it alone"

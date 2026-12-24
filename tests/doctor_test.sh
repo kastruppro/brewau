@@ -85,7 +85,12 @@ output="$( (
   doctor_git_locks
   pgrep() { return 0; }
   printf 'while active: %s\n' "$(doctor_git_locks)"
+  pgrep() { return 3; }
+  printf 'unchecked: %s\n' "$(doctor_git_locks)"
 ) )"
+check '[[ "${output}" == *"unchecked: "*"could not check whether Git is running (pgrep exit 3)"* && "${output#*unchecked: }" != *main.lock* ]]' \
+  "doctor does not call locks stale if it cannot check for Git"
+output="${output%$'\nunchecked: '*}"
 check '[[ "${output}" == *"no Git process running"*"refs/main.lock"*"bin/brew update-reset"*$'\''\nwhile active: '\'' ]]' \
   "doctor locates leftover tap locks and suggests the policy-approved repair only after Git exits"
 output="$(
@@ -100,6 +105,9 @@ echo 'could not protect Docker.app' >"${BREWAU_LOG_DIR}/upgrade.log"
 protection() { FAILED=0; OUTPUT="$(doctor_app_protection; echo "FAILED=${FAILED}")"; }
 protection
 check '[[ "${OUTPUT}" == *Docker.app* && "${OUTPUT}" == *FAILED=1 ]]' "legacy log fallback names app"
+printf 'bl\xe5: Docker.app: Operation not permitted\n' >"${BREWAU_LOG_DIR}/upgrade.log"
+OUTPUT="$(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; protection; echo "${OUTPUT}")"
+check '[[ "${OUTPUT}" == *Docker.app* && "${OUTPUT}" == *FAILED=1 ]]' "also in a log line that is not UTF-8"
 printf '%s' '{"status":"ok","blocked":[],"errors":[]}' >"${BREWAU_STATE_DIR}/last-result.json"
 protection
 check '[[ "${OUTPUT}" == *FAILED=0 ]]' "clean result overrides old protection log"
@@ -183,6 +191,14 @@ done
 PROCESSES="root /bin/x "$'\xff\xfe\n'"root /usr/bin/perl -e x -- /opt/.brewau-setup.lock 0 /bin/bash"
 OUTPUT="$(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; staged_doctor; echo "${OUTPUT}")"
 check '[[ "${OUTPUT}" == FAILED=0 ]]' "a lock holder is also found after a command line that is not UTF-8"
+# A set-uid root program that a user started shows root as its effective user only.
+(exec -a "${WORK}/operation.lock" /usr/bin/top -l 0 -s 100) >/dev/null 2>&1 & top_pid=$!
+ps() { /bin/ps "$@" | LC_ALL=C grep -F "${WORK}/operation.lock"; }
+for ((i=0; i<200; i++)); do ps -axww -o user=,command= | grep -q '^root ' && break; sleep 0.05; done
+check '[[ ${i} -lt 200 ]]' "top runs as root for this user"
+staged_doctor
+check '[[ "${OUTPUT}" == *FAILED=1 ]]' "which does not hide the app either"
+kill "${top_pid}"; wait "${top_pid}" 2>/dev/null
 PROCESSES=""
 eval "${real_stop_lock_free}"
 unset -f ps

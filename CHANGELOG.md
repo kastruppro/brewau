@@ -75,9 +75,17 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   repair and uninstall from touching an app another process still uses had the same error, but
   was never released with it. Both now run in a fixed C locale, and a search that fails counts as
   “still running” and is logged.
-- `brewau doctor` looks for running Git and brewau processes in the C locale too, so such a
-  process no longer leads to a false warning about leftover Git locks (also in 0.10.2) or apps.
-- `brew services` finds a service's data directories in a config file that is not UTF-8.
+- `brewau doctor` looks for running Git and brewau processes in the C locale too, so a process
+  name (Git) or command line (brewau) that is not UTF-8 no longer leads to a false warning about
+  leftover Git locks (also in 0.10.2) or apps. If it cannot check for Git, it says so instead of
+  calling the locks stale. Its fallback for older logs also finds app protection warnings on lines
+  that are not UTF-8.
+- `brew services` handles a service's config file that is not UTF-8: it finds the data directories
+  in it, still names old data and missing directories, and gives the service its own copy.
+- The new check for a process that still uses a staged app, and the one in `brewau doctor`, only
+  count processes that root (or `_brewau`) started. Before, any user could keep `sudo brewau repair`
+  from putting an app back, or hide the warning about it, with a set-uid program. This gave no
+  access to anything, and neither check was in 0.10.2 or earlier.
 
 ### Security
 
