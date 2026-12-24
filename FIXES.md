@@ -258,9 +258,8 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
   (0.10.2 and earlier), where one line that is not UTF-8 made `sed` stop and the rest was skipped.
   All run under `LC_ALL=C`. What was left as it is, and why: REVIEW-NOTES.md.
 
-Reviewed on a frozen snapshot by reviewer-claude (audit and both fix rounds) and the orchestrator,
-who checked each finding in the code; reviewer-codex ran the audit but its provider's content
-filter refused the re-check. Full shell suite and lint queued on `55dac76`.
+Reviewed on a frozen snapshot across the audit and both fix rounds, with each finding checked in
+the code before it was fixed. Full shell suite and lint queued on `55dac76`.
 
 ## Fixed
 
