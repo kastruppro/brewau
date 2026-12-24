@@ -4,7 +4,7 @@ All notable changes to brewau. The format follows [Keep a Changelog](https://kee
 and versions follow [Semantic Versioning](https://semver.org/). Details of each finding behind
 0.4.0 are in [FIXES.md](FIXES.md).
 
-## [0.10.3] - Unreleased
+## [0.10.3] - 2026-12-24
 
 ### Added
 
@@ -60,6 +60,14 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   if runs are being skipped, and when `brew update` was interrupted. Its missed-run hint shows the
   times in `UPGRADE_TIMES`.
 - The menu headline counts only updates that **Opdater alle** installs.
+- A manual self-update started from the menu bar app can no longer be stopped halfway by closing
+  the window or interrupting it. It ignores interrupt signals once it starts and shows a notice
+  that it cannot be stopped midway, so a scheduled job cannot begin beside a half-finished update.
+- After Ctrl-C, a hangup or a quit, the brew watchdog ends from the signal it received instead of
+  exiting normally, so a script that runs a self-update directly sees the interruption. A hangup
+  or quit while a root service's cache is prepared no longer leaves a temporary copy of the
+  Homebrew settings behind. Commands for root services recreate a missing
+  `/opt/brewau/var/root-cache` themselves; a wrong owner, mode or a symlink is still refused.
 
 ### Security
 

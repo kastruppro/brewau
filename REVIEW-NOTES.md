@@ -87,3 +87,9 @@ reported again as new bugs. Add evidence when an entry changes.
 - **`brewau.conf` is parsed under the caller's locale**, but only an administrator can write it
   (`settings.lock`), so it is not a boundary a `brewau_users` member can reach. Do not report it
   as a locale escalation.
+
+- **A manual self-update ignores interrupt signals once it starts** (0.10.3). The menu bar app's
+  self-update, like `protect`, ignores INT, TERM, HUP, QUIT and TSTP after it begins, and tells the
+  user it cannot be stopped midway. Releasing the operation lock halfway would let a scheduled job
+  start beside a half-finished update. Do not report the manual self-update as unresponsive to
+  Ctrl-C or to closing the window.

@@ -109,14 +109,13 @@ not reproduced; its likely cause was found on 2026-12-24 (see below).
   operation lock for hours. It is stopped after 5 minutes with a message, like `brew update`, and
   the service command is not run. The watchdog that enforces the limit also stops brew on Ctrl-C
   or a closed terminal; otherwise that brew would have gone on without a limit.
-- [ ] Ctrl-C in `sudo brewau self-update` ends the agent and releases the operation lock, but setup and
-  brew go on without it, so a scheduled job can start next to them (older than 0.10.3). Let
-  `self-update-now` ignore INT, HUP, QUIT and TSTP, as `protect` does in `app/Agent.swift`.
-- [ ] After Ctrl-C `brewau_brew_worker` exits 143 instead of dying from the signal, so a script that
-  calls it goes on. Only seen with `brewau-setup self-update --now` run directly.
-- [ ] If `/opt/brewau/var/root-cache` is deleted by hand, commands for root services stop with only a
-  `find: ... No such file or directory`. `sudo brewau repair` creates it again; let the message say so.
-- Live verify self-update from 0.10.1 to 0.10.2.
+- [x] Ctrl-C in `sudo brewau self-update` ended the agent and released the operation lock while setup
+  and brew went on without it, so a scheduled job could start next to them. The menu bar app's
+  manual self-update now ignores INT, HUP, QUIT and TSTP once it starts, as `protect` does, and
+  shows a notice that it cannot be stopped midway (0.10.3).- [x] After Ctrl-C `brewau_brew_worker` exited 143 instead of dying from the signal, so a script that
+  calls it went on. It now stops brew, removes its group file and ends from the same signal (0.10.3).- [x] If `/opt/brewau/var/root-cache` was deleted by hand, commands for root services stopped with only
+  a `find: ... No such file or directory`. Root service commands now recreate the folder themselves;
+  a wrong owner, mode or a symlink is still refused (0.10.3).- Live verify self-update from 0.10.1 to 0.10.2.
 - [x] Measured on 2026-12-24 in a macOS 27.3 VM, after the change to batches: a package update
   with 5702 directories to lock took 18 seconds, a first install 34 and a repair 11. Before, setup
   was cut off at 240 seconds.
