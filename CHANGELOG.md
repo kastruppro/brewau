@@ -28,6 +28,10 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
 
 ### Fixed
 
+- Setup and repair secure Homebrew's directories in batches instead of one at a time. With
+  thousands of directories an install or update could run into the four-minute limit for setup.
+- Setup and repair no longer stop at files and folders in Homebrew that are locked in Finder
+  (`uchg`) or append-only (`uappnd`), unless such a file is also hard-linked.
 - Setup, repair and uninstall no longer stop at hard-linked files in Homebrew; each name gets its
   own copy. They still stop if such a file is open for writing, naming the program, or belongs to
   another account and may not safely be copied.

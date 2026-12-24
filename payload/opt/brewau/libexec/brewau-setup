@@ -215,9 +215,13 @@ prefix_permission_change() {
   return 1
 }
 
+# With a user flag set, not even root can change the owner. Callers leave out
+# hard-linked files, so flags on a file outside the prefix are never cleared.
 prefix_chown() {
   local owner="$1"
   shift
+  prefix_permission_change find -P "$@" \( ! -user "${owner}" -o ! -group admin \) \
+    \( -flags +uchg -o -flags +uappnd \) -exec chflags -h nouchg,nouappnd {} + &&
   prefix_permission_change find -P "$@" \( ! -user "${owner}" -o ! -group admin \) -exec chown -h "${owner}:admin" {} +
 }
 
@@ -233,24 +237,51 @@ prefix_check_parent() {
 
 # Each scan prunes directories whose children are still unsafe to touch.
 prefix_unlocked_dirs() {
-  find -P "${HOMEBREW_PREFIX_PATH}" -type d \
-    \( ! -user "${BREWAU_USER}" -o ! -group admin -o -perm -g+w -o -perm -o+w -o -acl \) -prune "$@"
+  local action="$1"
+  shift
+  find -P "$@" -type d \
+    \( ! -user "${BREWAU_USER}" -o ! -group admin -o -perm -g+w -o -perm -o+w -o -acl \) -prune "${action}"
+}
+
+# Every directory given here has only locked parents, so none can be swapped
+# while the others are handled. All modes are recorded before any is changed.
+prefix_lock_batch() {
+  local left
+  find -P "$@" -maxdepth 0 ! -path $'*\n*' \( -perm -g+w -o -perm -o+w \) \
+    -exec stat -f '%Lp %N' {} + >>"${ORIGINAL_MODES_FILE}" || return 1
+  prefix_chown "${BREWAU_USER}" "$@" -maxdepth 0 -type d || return 1
+  prefix_permission_change brewau_lock_path "$@" || return 1
+  # Without this check a change that has no effect would be tried forever.
+  left="$(prefix_unlocked_dirs -print "$@" -maxdepth 0)" || return 1
+  [[ -z "${left}" ]] || {
+    echo "brewau: could not lock ${left%%$'\n'*}: it is still unlocked after changing it" >&2
+    return 1
+  }
 }
 
 prefix_lock_directories() (
-  local scan dir
+  local scan dir level batch
+  # Left by a run that was killed; the setup lock is held, so no other run uses them.
+  find -P "${BREWAU_STAGING_DIR}" -maxdepth 1 -type f -name 'prefix-dirs.??????' -exec rm -f {} + || true
   scan="$(mktemp "${BREWAU_STAGING_DIR}/prefix-dirs.XXXXXX")" || return 1
   trap 'rm -f "${scan}"' EXIT
-  while :; do
-    prefix_unlocked_dirs -print0 >"${scan}" || return 1
+  # Each scan is at least one level deeper, and a path has at most 512 levels.
+  for ((level = 0; level <= 512; level++)); do
+    prefix_unlocked_dirs -print0 "${HOMEBREW_PREFIX_PATH}" >"${scan}" || return 1
     [[ -s "${scan}" ]] || return 0
+    batch=()
     while IFS= read -r -d '' dir; do
-      find -P "${dir}" -maxdepth 0 ! -path $'*\n*' \( -perm -g+w -o -perm -o+w \) \
-        -exec stat -f '%Lp %N' {} + >>"${ORIGINAL_MODES_FILE}" || return 1
-      prefix_chown "${BREWAU_USER}" "${dir}" -maxdepth 0 || return 1
-      prefix_permission_change brewau_lock_path "${dir}" || return 1
+      batch+=("${dir}")
+      # 500 paths of at most 1024 bytes stay well below the argument limit of 1 MB.
+      [[ ${#batch[@]} -eq 500 ]] || continue
+      prefix_lock_batch "${batch[@]}" || return 1
+      batch=()
     done <"${scan}"
+    [[ ${#batch[@]} -eq 0 ]] || prefix_lock_batch "${batch[@]}" || return 1
   done
+  IFS= read -r -d '' dir <"${scan}"
+  echo "brewau: could not lock ${HOMEBREW_PREFIX_PATH}: unlocked directories keep appearing, such as ${dir}" >&2
+  return 1
 )
 
 owner_generated_uid() {

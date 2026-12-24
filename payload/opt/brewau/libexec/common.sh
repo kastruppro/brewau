@@ -1117,14 +1117,14 @@ brewau_unlink_copies() {
   ' -- "${BREWAU_STAGING_DIR}"
 }
 
-# Locks one directory whose parent is already locked. Clears the user flags
+# Locks directories whose parents are already locked. Clears the user flags
 # first: with uchg set, not even root can change it.
 brewau_lock_path() {
-  /usr/bin/find -P "$1" -maxdepth 0 -type d ! -user root ! -user "${BREWAU_USER}" \
+  /usr/bin/find -P "$@" -maxdepth 0 -type d ! -user root ! -user "${BREWAU_USER}" \
     \( -flags +uchg -o -flags +uappnd \) -exec /usr/bin/chflags -h nouchg,nouappnd {} + &&
-  /usr/bin/find -P "$1" -maxdepth 0 -type d ! -user root ! -user "${BREWAU_USER}" -exec /usr/sbin/chown -h "${BREWAU_USER}:admin" {} + &&
-  /usr/bin/find -P "$1" -maxdepth 0 -type d \( -perm -g+w -o -perm -o+w \) -exec /bin/chmod -h go-w {} + &&
-  /usr/bin/find -P "$1" -maxdepth 0 -type d -acl -exec /bin/chmod -h -N {} +
+  /usr/bin/find -P "$@" -maxdepth 0 -type d ! -user root ! -user "${BREWAU_USER}" -exec /usr/sbin/chown -h "${BREWAU_USER}:admin" {} + &&
+  /usr/bin/find -P "$@" -maxdepth 0 -type d \( -perm -g+w -o -perm -o+w \) -exec /bin/chmod -h go-w {} + &&
+  /usr/bin/find -P "$@" -maxdepth 0 -type d -acl -exec /bin/chmod -h -N {} +
 }
 
 # True if the app is a symlink, or anything in it is owned by someone other

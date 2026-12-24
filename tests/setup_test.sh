@@ -659,6 +659,210 @@ done
 got="$(foreign_link "$(id -u)" 2>&1)"
 check "0 1 104755" "$? $(stat -f '%l %p' "${WORK}/protected-prefix/shared")" "the original owner's own file is copied with its mode"
 
+# --- prefix directories are locked one level at a time ------------------------
+LOCK="${WORK}/lock"
+mkdir -p "${LOCK}/bin" "${LOCK}/stub" "${LOCK}/staging" "${LOCK}/outside"
+chmod 777 "${LOCK}/outside"
+other_group="$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -1)"
+# Count each process, and let the test user's own group stand in for admin.
+for tool in /usr/bin/find /usr/bin/stat /usr/sbin/chown /bin/chmod /usr/bin/chflags; do
+  cat >"${LOCK}/bin/${tool##*/}" <<TOOL
+#!/bin/bash
+echo "${tool##*/}" >>"${LOCK}/calls"
+args=()
+for arg in "\$@"; do
+  case "\${arg}" in admin|*:admin) arg="\${arg%admin}$(id -gn)" ;; esac
+  args+=("\${arg}")
+done
+exec ${tool} "\${args[@]}"
+TOOL
+  chmod +x "${LOCK}/bin/${tool##*/}"
+done
+lock_dirs() (
+  PATH="${LOCK}/bin:${PATH}"
+  HOMEBREW_PREFIX_PATH="${LOCK}/prefix"
+  BREWAU_STAGING_DIR="${LOCK}/staging"
+  ORIGINAL_MODES_FILE="${LOCK}/modes"
+  BREWAU_USER="$(id -un)"
+  eval "$(declare -f brewau_lock_path | sed -E 's#/usr/s?bin/|/bin/##g')"
+  "${@:-prefix_lock_directories}"
+)
+# Replace one tool for a single run: stub NAME BODY FUNCTION.
+lock_stub() {
+  printf '#!/bin/bash\n%s\n' "$2" >"${LOCK}/stub/$1"
+  chmod +x "${LOCK}/stub/$1"
+  PATH="${LOCK}/stub:${PATH}"
+  "$3"
+}
+lock_tree() {
+  local p="${LOCK}/prefix"
+  rm -rf "${p}" "${LOCK}/modes" "${LOCK}"/stub/*
+  mkdir -p "${p}/Cellar/with  space/-dash/deep" "${p}/Cellar/new"$'\n'"line/below" "${p}/locked/open/acl" \
+    "${p}/group/only" "${p}/-top" "${p}/gone"
+  ln -s "${LOCK}/outside" "${p}/link"
+  chmod 775 "${p}" "${p}/Cellar/with  space" "${p}/Cellar/with  space/-dash/deep" "${p}/-top" "${p}/gone"
+  chmod 777 "${p}/Cellar" "${p}/Cellar/new"$'\n'"line" "${p}/Cellar/new"$'\n'"line/below" "${p}/locked/open"
+  chmod 2775 "${p}/Cellar/with  space/-dash"
+  chmod 755 "${p}/locked" "${p}/group" "${p}/group/only" "${p}/locked/open/acl"
+  chgrp "${other_group}" "${p}/group" "${p}/group/only" "${p}/Cellar/with  space"
+  chmod +a "everyone allow add_file" "${p}/locked/open/acl"
+  chmod +a "everyone allow add_file" "${p}/Cellar/with  space"
+}
+lock_state() {
+  find -P "${LOCK}/prefix" "${LOCK}/outside" -exec stat -f '%Sp %Sg %N' {} +
+  find -P "${LOCK}/prefix" -acl -print
+}
+# What uninstall reads: the last line for each path.
+lock_modes() { awk '{ m = $1; sub(/^[0-9]+ /, ""); last[$0] = m } END { for (p in last) print last[p], p }' "${LOCK}/modes" | sort; }
+# The loop before batches, as the reference for the record and the result.
+lock_one_by_one() {
+  local dir
+  while :; do
+    find -P "${HOMEBREW_PREFIX_PATH}" -type d \
+      \( ! -user "${BREWAU_USER}" -o ! -group admin -o -perm -g+w -o -perm -o+w -o -acl \) -prune -print0 >"${LOCK}/scan"
+    [[ -s "${LOCK}/scan" ]] || return 0
+    while IFS= read -r -d '' dir; do
+      find -P "${dir}" -maxdepth 0 ! -path $'*\n*' \( -perm -g+w -o -perm -o+w \) \
+        -exec stat -f '%Lp %N' {} + >>"${ORIGINAL_MODES_FILE}" || return 1
+      prefix_chown "${BREWAU_USER}" "${dir}" -maxdepth 0 || return 1
+      prefix_permission_change brewau_lock_path "${dir}" || return 1
+    done <"${LOCK}/scan"
+  done
+}
+lock_tree
+lock_dirs lock_one_by_one
+check "0" "$?" "the reference loop locks the tree"
+want_state="$(lock_state)"
+want_modes="$(cat "${LOCK}/modes")"
+want_last="$(lock_modes)"
+lock_tree
+got="$(lock_dirs 2>&1)"
+check "0 " "$? ${got}" "several levels with mixed groups, modes, ACLs and odd names are locked"
+check "${want_state}" "$(lock_state)" "batches leave the same owners, modes and ACLs, and do not follow a symlink"
+check "${want_modes}" "$(cat "${LOCK}/modes")" "batches record the same modes in the same order"
+check "0 yes" "$(grep -c 'line' "${LOCK}/modes") $(grep -qF "775 ${LOCK}/prefix/-top" "${LOCK}/modes" && echo yes)" \
+  "a name with a newline is not recorded"
+check "" "$(ls -A "${LOCK}/staging")" "the scan file is removed"
+
+# Each batch asks for three changes (flags, owner, lock), on three levels.
+lock_kill_at() {
+  local calls=0
+  eval "real_$(declare -f prefix_permission_change)"
+  prefix_permission_change() {
+    calls=$((calls + 1))
+    [[ ${calls} -ne ${kill_at} ]] || kill -9 "$(exec /bin/sh -c 'echo $PPID')"
+    real_prefix_permission_change "$@"
+  }
+  prefix_lock_directories
+}
+for kill_at in 1 2 3 4 5 6 7 8 9; do
+  lock_tree
+  { lock_dirs lock_kill_at; } >/dev/null 2>&1
+  status=$?
+  lock_dirs
+  check "137 0" "${status} $?" "a run killed at change ${kill_at} can be resumed"
+  check "${want_state}" "$(lock_state)" "resuming after change ${kill_at} locks everything"
+  check "${want_last}" "$(lock_modes)" "resuming after change ${kill_at} keeps the original modes"
+done
+# The next run removes what a killed one left, but only its own regular files.
+rm -f "${LOCK}"/staging/*
+echo keep >"${LOCK}/outside/kept"
+touch "${LOCK}/staging/prefix-dirs.aaaaaa" "${LOCK}/staging/prefix-dirs.bbbbbb" "${LOCK}/staging/other"
+mkdir "${LOCK}/staging/prefix-dirs.folder"
+ln -s "${LOCK}/outside/kept" "${LOCK}/staging/prefix-dirs.linked"
+lock_dirs
+check "0 other prefix-dirs.folder prefix-dirs.linked keep" \
+  "$? $(ls -A "${LOCK}/staging" | paste -sd ' ' -) $(cat "${LOCK}/outside/kept")" "scan files of a killed run are removed"
+rm -rf "${LOCK}"/staging/*
+
+# With a user flag set, not even root can change the owner.
+lock_files() { prefix_chown "${BREWAU_USER}" "${HOMEBREW_PREFIX_PATH}" ! -type d -links 1; }
+lock_tree
+echo data >"${LOCK}/prefix/group/file"
+echo data >"${LOCK}/prefix/group/append"
+echo data >"${LOCK}/outside/shared"
+ln "${LOCK}/outside/shared" "${LOCK}/prefix/group/shared"
+ln -s "${LOCK}/outside/kept" "${LOCK}/prefix/group/link"
+chgrp -h "${other_group}" "${LOCK}/prefix/group/"* "${LOCK}/outside/kept"
+chflags uchg "${LOCK}/prefix/group/only" "${LOCK}/prefix/group/file" "${LOCK}/outside/shared" "${LOCK}/outside/kept"
+chflags uappnd "${LOCK}/prefix/group/append"
+chflags uchg "${LOCK}/prefix/group"
+lock_shared_group="$(stat -f %Sg "${LOCK}/outside/shared")"
+got="$(lock_dirs 2>&1)"
+check "0 - -" "$? $(stat -f %Sf "${LOCK}/prefix/group" "${LOCK}/prefix/group/only" | paste -sd ' ' -)${got}" "directories with a user flag are locked"
+got="$(lock_dirs lock_files 2>&1)"
+check "0 - -" "$? $(stat -f %Sf "${LOCK}/prefix/group/file" "${LOCK}/prefix/group/append" | paste -sd ' ' -)${got}" "files with a user flag change owner"
+check "$(id -gn) $(id -gn)" "$(stat -f %Sg "${LOCK}/prefix/group/only" "${LOCK}/prefix/group/file" | paste -sd ' ' -)" "to the expected owner"
+check "uchg uchg" "$(stat -f %Sf "${LOCK}/outside/shared" "${LOCK}/outside/kept" | paste -sd ' ' -)" \
+  "a file outside the prefix keeps its flags, whether hard-linked or symlinked"
+# Even if a scanned directory is replaced by such a hard link.
+lock_replaced() {
+  prefix_lock_batch "${LOCK}/prefix/group/shared"
+}
+lock_dirs lock_replaced >/dev/null 2>&1
+check "uchg ${lock_shared_group}" "$(stat -f '%Sf %Sg' "${LOCK}/outside/shared")" "also when it took a directory's place after the scan"
+chflags -R nouchg,nouappnd "${LOCK}/prefix" "${LOCK}/outside"
+rm -f "${LOCK}/outside/"*
+
+# A directory that disappears after the scan stops the run before that level changes.
+lock_vanish() {
+  local scans=0
+  find() {
+    command find "$@" || return
+    [[ " $* " != *" -print0 "* ]] || scans=$((scans + 1))
+    [[ ${scans} -ne 2 || ! -d "${LOCK}/prefix/gone" ]] || rmdir "${LOCK}/prefix/gone"
+  }
+  prefix_lock_directories
+}
+lock_tree
+got="$(lock_dirs lock_vanish 2>&1)"
+check "1 yes 777" "$? $([[ "${got}" == *"/gone: No such file"* ]] && echo yes || echo "${got}") $(stat -f %Lp "${LOCK}/prefix/Cellar")" \
+  "a directory that disappears between scan and change stops the run"
+lock_dirs
+check "0 755" "$? $(stat -f %Lp "${LOCK}/prefix/Cellar")" "and the next run finishes"
+
+# Any failed step stops before the level below, and still points to App Management.
+lock_denied() { lock_stub chmod 'echo "chmod: /x/Foo.app/Contents: Operation not permitted" >&2; exit 1' prefix_lock_directories; }
+lock_tree
+got="$(lock_dirs lock_denied 2>&1)"
+check "1 yes 775 777" "$? $([[ "${got}" == *"macOS App Management"* ]] && echo yes || echo "${got}") $(stat -f %Lp "${LOCK}/prefix" "${LOCK}/prefix/Cellar" | paste -sd ' ' -)" \
+  "a denied change stops the run and gives the App Management hint"
+
+# A change that reports success but does nothing must not be tried forever.
+lock_stuck() {
+  local scans=0
+  find() {
+    [[ " $* " != *" -print0 "* ]] || scans=$((scans + 1))
+    [[ ${scans} -le 20 ]] || exit 99
+    command find "$@"
+  }
+  lock_stub chown 'exit 0' prefix_lock_directories
+}
+lock_tree
+got="$(lock_dirs lock_stuck 2>&1)"
+check "1 yes" "$? $([[ "${got}" == *"could not lock ${LOCK}/prefix/"* ]] && echo yes || echo "${got}")" \
+  "a directory that stays unlocked stops the run and is named"
+
+# Nor may directories that keep coming back while setup runs.
+lock_returning() {
+  prefix_unlocked_dirs() { printf '%s\0' "${LOCK}/prefix/again"; }
+  prefix_lock_batch() { :; }
+  prefix_lock_directories
+}
+got="$(lock_dirs lock_returning 2>&1)"
+check "1 yes" "$? $([[ "${got}" == *"keep appearing, such as ${LOCK}/prefix/again" ]] && echo yes || echo "${got}")" \
+  "directories that keep coming back stop the run and one is named"
+
+rm -rf "${LOCK}/prefix"
+mkdir -p "${LOCK}/prefix/"{0..19}/{0..99}
+chmod -R 775 "${LOCK}/prefix"
+rm -f "${LOCK}/calls" "${LOCK}/modes"
+lock_dirs
+check "0 2021 0" "$? $(wc -l <"${LOCK}/modes" | tr -d ' ') $(find "${LOCK}/prefix" -perm -g+w | wc -l | tr -d ' ')" "2000 directories are recorded and locked"
+got="$(wc -l <"${LOCK}/calls" | tr -d ' ')"
+check "yes" "$([[ ${got} -lt 100 ]] && echo yes || echo "${got}")" "without starting processes for each directory"
+rm -rf "${LOCK}"
+
 # --- uninstall validates the original owner before making any changes -----
 got="$( (
   HOMEBREW_PREFIX_PATH="${WORK}/guard-prefix"

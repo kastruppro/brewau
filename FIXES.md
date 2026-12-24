@@ -64,12 +64,16 @@ All fixed items have tests (`make test`) except where root is needed (noted).
 ### Job control
 
 Live use on the owner's Mac on 2026-12-01 and 2026-12-04 exposed the self-update setup hang,
-stale Homebrew cask record and stuck refresh addressed below. The original postinstall hang's
-exact cause remains unproven.
+stale Homebrew cask record and stuck refresh addressed below. The original postinstall hang was
+not reproduced; its likely cause was found on 2026-12-24 (see below).
 
 - [x] Limit setup to 240 seconds and defer it until after the installer during self-update.
 - [x] Repair a stale Homebrew brewau cask record without reinstalling, after setup succeeds.
 
+- [x] Original postinstall hang: likely cause found and fixed, but the old hang itself was not
+  reproduced. Setup secured the prefix one directory at a time, with several processes for each.
+  In a macOS 27 VM a first install with 5276 directories hit the 240-second limit twice.
+  Directories are now handled in batches, one level at a time.
 - [x] Bound Homebrew refreshes in upgrades, scans and manual self-updates. After a five-minute
   timeout the job logs the warning and continues using the current tap data unless Git locks
   remain.
@@ -84,7 +88,11 @@ exact cause remains unproven.
 ### Open follow-ups
 
 - Live verify self-update from 0.10.1 to 0.10.2.
-- Determine the root cause of the original postinstall hang.
+- [x] Measured on 2026-12-24 in a macOS 27.3 VM, after the change to batches: a package update
+  with 5702 directories to lock took 18 seconds, a first install 34 and a repair 11. Before, setup
+  was cut off at 240 seconds.
+- Locking an app still handles one directory at a time: 24 seconds for an app with 1074 unlocked
+  directories. Only apps whose directories are not yet locked are affected.
 
 - Live verify stopping an installed launchd job and resuming it with a new run.
 
@@ -135,11 +143,25 @@ run against the real system.
 
 Before the next release:
 
-- [ ] Test on a real Mac: install or upgrade over 0.10.2 with hard-linked kegs, install a font
-  cask, move an app back from `~/Applications`, uninstall, `make notarize` and `make tap`.
+- [x] Tested in a macOS 27.3 VM on 2026-12-24:
+  - upgrade over 0.10.2 with 364 hard-linked `postgresql@19` files: 10 seconds, and the running
+    server kept its data
+  - a font cask goes to `/Library/Fonts`
+  - an app moved back from `~/Applications` as the README describes
+  - uninstall
+  - setup killed at 8 points while locking an app: the app was always restored whole and signed
+  - install through `brew install --cask`
+- [ ] Still to test: `make notarize`, `make tap`, self-update to a new version, the menu's content,
+  and App Management (SIP is off in the VM image).
 
 Known gaps:
 
+- [ ] macOS `stat` exits 0 when it cannot write its output. With a full disk, setup locks
+  directories and files without recording their original modes (reproduced on `680d357`; in
+  `prefix_lock_batch` and `take_over_prefix`).
+- [ ] Uninstall handles about 340 entries per second, so about 7 minutes for 142000.
+- [ ] An uninstall refused because a file is open for writing has already restored the shell
+  profiles.
 - [ ] A changed app can still be recorded as trusted if brewau is killed between cleaning staging
   and the signature check, or if a job runs before the repair (older than this audit). Do not
   write the untrusted mark before locking: every kill in that window would leave a good app
