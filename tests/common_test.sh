@@ -651,6 +651,9 @@ cat >"${WORK}/prefix/opt/svc/sh.brew.svc.plist" <<EOF
 EOF
 check "/svc-data ok" "$( (set -o pipefail; brewau_service_var_dirs svc | tr '\n' ' '; echo ok))" \
   "succeeds, and skips commented-out config"
+printf 'name = bl\xe5\ndir %s/latin1\n' "${VAR}" >"${WORK}/prefix/etc/svc.conf"
+check "/svc-data /latin1 " "$(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; brewau_service_var_dirs svc | tr '\n' ' ')" \
+  "finds the directories in a config that is not UTF-8"
 
 # --- brewau_rewrite_file -----------------------------------------------------
 echo "keep" >"${WORK}/file"

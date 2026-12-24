@@ -68,6 +68,16 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
   or quit while a root service's cache is prepared no longer leaves a temporary copy of the
   Homebrew settings behind. Commands for root services recreate a missing
   `/opt/brewau/var/root-cache` themselves; a wrong owner, mode or a symlink is still refused.
+- The check whether Homebrew is still running could miss it. In a UTF-8 locale the search
+  (`pgrep -f`) fails as soon as one process on the Mac has a command line that is not valid UTF-8,
+  and brewau took that for “nothing is running”, so a first install could go ahead when it should
+  have waited. 0.10.2 and earlier have this error too: update to 0.10.3. The new check that keeps
+  repair and uninstall from touching an app another process still uses had the same error, but
+  was never released with it. Both now run in a fixed C locale, and a search that fails counts as
+  “still running” and is logged.
+- `brewau doctor` looks for running Git and brewau processes in the C locale too, so such a
+  process no longer leads to a false warning about leftover Git locks (also in 0.10.2) or apps.
+- `brew services` finds a service's data directories in a config file that is not UTF-8.
 
 ### Security
 

@@ -364,6 +364,23 @@ restore_fixture >/dev/null 2>&1
 check "1 gone unmarked 1" "$? $(lost_state)" "an app another process still works on is left alone"
 kill "${staging_pid}" 2>/dev/null
 wait "${staging_pid}" 2>/dev/null
+# One process whose arguments are not valid UTF-8 makes pgrep -f give up in a UTF-8 locale.
+bad_argv() { exec /usr/bin/perl -e 'sleep 30' "$(printf '\xff\xfe')"; }
+in_utf8() ( unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; "$@" )
+staged_app
+interrupted_lock ditto 2>/dev/null
+bad_argv & bad_argv_pid=$!
+/usr/bin/perl -e 'sleep 30' "$(echo "${STAGED}"/app-copy.*)/old/Lost.app" & staging_pid=$!
+sleep 0.3
+in_utf8 restore_fixture >/dev/null 2>&1
+check "1 gone unmarked 1" "$? $(lost_state)" "also while another process has arguments that are not UTF-8"
+kill "${staging_pid}" "${bad_argv_pid}" 2>/dev/null
+wait "${staging_pid}" "${bad_argv_pid}" 2>/dev/null
+# Only exit status 1 means that no process was found.
+got="$(pgrep() { return 3; }; restore_fixture 2>&1)"
+check "1 gone unmarked 1" "$? $(lost_state)" "an app is left alone if the processes cannot be checked"
+check "yes" "$([[ "${got}" == *"could not check whether a process still uses ${STAGED}/app-copy."*"(pgrep exit 3)"* ]] && echo yes || echo "${got}")" \
+  "and the log says so"
 # Any user can put that path in a command line; only root's processes count (here: this user's).
 got="$(
   pgrep() { printf '%s\n' "$*" >"${WORK}/pgrep-args"; return 1; }
@@ -1041,6 +1058,8 @@ check "%${BREWAU_USERS_GROUP} ALL=(root) NOPASSWD: ${BREWAU_LIBEXEC}/brewau-agen
 
 # --- LaunchDaemons: fixed entry points, validation, and safe reload -----------
 BREWAU_PLIST="${WORK}/launch/com.kastruppro.brewau.upgrade.plist"
+# Not the installed brewau's: it may be updating itself right now.
+BREWAU_SELF_UPDATE_MARKER="${WORK}/self-update.pid"
 mkdir -p "${WORK}/launch" "${WORK}/loaded"
 chown() { :; }
 launchctl() {
@@ -1363,13 +1382,28 @@ check "yes " "$([[ -e "${BREWAU_SUDOERS}" ]] && echo yes) $(cat "${WORK}/launch-
 HOMEBREW_PREFIX_PATH="${WORK}/brewprefix"
 BREWAU_USER="_brewau"
 mkdir -p "${HOMEBREW_PREFIX_PATH}"
+# Only this test's own processes: a real brew, or the same test in another checkout, may be running.
+pgrep() { /usr/bin/pgrep -P $$ "$@"; }
 check "no" "$(homebrew_installing_brewau && echo yes || echo no)" "no Homebrew running, nothing to wait for"
 /bin/bash -c 'sleep 30; :' "${HOMEBREW_PREFIX_PATH}/Library/Homebrew/brew.rb" &
 FAKE_BREW=$!
 sleep 0.3
 check "yes" "$(homebrew_installing_brewau && echo yes || echo no)" "Homebrew of the prefix owner is still busy"
+bad_argv & bad_argv_pid=$!
+sleep 0.3
+check "yes" "$(in_utf8 homebrew_installing_brewau && echo yes || echo no)" "also while another process has arguments that are not UTF-8"
 kill "${FAKE_BREW}" 2>/dev/null
 wait "${FAKE_BREW}" 2>/dev/null
+check "no" "$(in_utf8 homebrew_installing_brewau && echo yes || echo no)" "and that process alone is not Homebrew"
+kill "${bad_argv_pid}" 2>/dev/null
+wait "${bad_argv_pid}" 2>/dev/null
+got="$(
+  pgrep() { return 3; }
+  homebrew_installing_brewau && homebrew_installing_brewau && echo busy
+)"
+check "1 busy" "$(grep -c "could not check whether Homebrew is running (pgrep exit 3)" <<<"${got}") ${got##*$'\n'}" \
+  "Homebrew counts as busy if the processes cannot be checked, which is logged once"
+unset -f pgrep
 
 # --- restarting the brewau app after an upgrade ------------------------------------------
 : >"${WORK}/app-calls"

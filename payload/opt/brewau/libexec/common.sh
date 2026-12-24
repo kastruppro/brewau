@@ -406,8 +406,8 @@ brewau_service_var_dirs() {
   while IFS= read -r path; do
     path="${path#*=}"
     if [[ "${path}" == "${HOMEBREW_PREFIX_PATH}/etc/"* && -f "${path}" ]]; then
-      # Not in comments; a config without any is fine (pipefail).
-      sed '/^[[:space:]]*[#;]/d' "${path}" 2>/dev/null | grep -oE "${var//./\\.}/[^[:space:]\"';,]+" || true
+      # Not in comments; a config without any is fine (pipefail). It need not be UTF-8.
+      LC_ALL=C sed '/^[[:space:]]*[#;]/d' "${path}" 2>/dev/null | LC_ALL=C grep -oE "${var//./\\.}/[^[:space:]\"';,]+" || true
     else
       echo "${path}"
     fi

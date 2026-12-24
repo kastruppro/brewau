@@ -319,7 +319,7 @@ doctor_staged_apps() {
   [[ ${#dirs[@]} -gt 0 ]] || return 0
   stop_lock_free || rc=$?
   [[ ${rc} -ne 75 ]] || return 0
-  if ps -axww -o user=,command= | awk -v user="${BREWAU_USER}" '($1 == "root" || $1 == user) &&
+  if ps -axww -o user=,command= | LC_ALL=C awk -v user="${BREWAU_USER}" '($1 == "root" || $1 == user) &&
     /operation[.]lock|[.]brewau-setup[.]lock|brewau-agen[t] / { found = 1 } END { exit !found }'; then return 0; fi
   for dir in "${dirs[@]}"; do
     # Finished meanwhile.
@@ -429,7 +429,7 @@ doctor_language_prefixes() {
 
 doctor_git_locks() {
   local locks
-  pgrep -x 'git(-.*)?' >/dev/null 2>&1 && return 0
+  LC_ALL=C pgrep -x 'git(-.*)?' >/dev/null 2>&1 && return 0
   locks="$(brewau_git_locks)" || return 0
   [[ -n "${locks}" ]] || return 0
   bad "Git lock files remain with no Git process running:"

@@ -245,6 +245,18 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
   Homebrew, and `brew commands` takes no arguments (236c9c0, first narrowed in 59bd542).
 - [x] The check of a blocked tap's remote, and of tap names, followed the caller's locale too, so
   a crafted locale could keep a tap from being blocked. Both now run under `LC_ALL=C` (55dac76).
+- [x] `pgrep -f` fails with exit 3 (“illegal byte sequence”) in a UTF-8 locale as soon as one
+  process on the Mac has arguments that are not valid UTF-8, and brewau read every failure as “no
+  such process”. Affected: `homebrew_installing_brewau` (the same call is in 0.10.2 and every
+  earlier tag checked, back to 0.7.0) and the check in `restore_apps` for a process that still uses
+  a staged app (new in 0.10.3, never released). Both now run under `LC_ALL=C`; only exit 1 means
+  “none found”, and any other failure counts as busy and is logged. Waiting for Homebrew stays
+  limited to 30 minutes. The tests run a real process with invalid bytes in its arguments.
+- [x] Same class, found by going through the other text tools in `payload/`, `scripts/` and
+  `install.sh`: the Git process check in `brewau doctor` (in 0.10.2, not in 0.10.1), its search for
+  the holder of a lock (new in 0.10.3), and the search for data directories in a service's config
+  (0.10.2 and earlier), where one line that is not UTF-8 made `sed` stop and the rest was skipped.
+  All run under `LC_ALL=C`. What was left as it is, and why: REVIEW-NOTES.md.
 
 Reviewed on a frozen snapshot by reviewer-claude (audit and both fix rounds) and the orchestrator,
 who checked each finding in the code; reviewer-codex ran the audit but its provider's content

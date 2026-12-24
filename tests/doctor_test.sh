@@ -88,6 +88,12 @@ output="$( (
 ) )"
 check '[[ "${output}" == *"no Git process running"*"refs/main.lock"*"bin/brew update-reset"*$'\''\nwhile active: '\'' ]]' \
   "doctor locates leftover tap locks and suggests the policy-approved repair only after Git exits"
+output="$(
+  HOMEBREW_PREFIX_PATH="${WORK}/locked-prefix"
+  pgrep() { [[ "${LC_ALL:-}" == C ]]; }
+  doctor_git_locks
+)"
+check '[[ -z "${output}" ]]' "doctor looks for Git in the C locale, where no process name can stop the search"
 rm -f "${BREWAU_STATE_DIR}/catalog.json"
 
 echo 'could not protect Docker.app' >"${BREWAU_LOG_DIR}/upgrade.log"
@@ -174,6 +180,9 @@ for holder in "_brewau /usr/bin/perl -e x -- /opt/brewau/var/state/operation.loc
   staged_doctor
   check '[[ "${OUTPUT}" == *FAILED=1 ]]' "but not another user's imitation"
 done
+PROCESSES="root /bin/x "$'\xff\xfe\n'"root /usr/bin/perl -e x -- /opt/.brewau-setup.lock 0 /bin/bash"
+OUTPUT="$(unset LC_ALL LC_CTYPE; export LANG=en_US.UTF-8; staged_doctor; echo "${OUTPUT}")"
+check '[[ "${OUTPUT}" == FAILED=0 ]]' "a lock holder is also found after a command line that is not UTF-8"
 PROCESSES=""
 eval "${real_stop_lock_free}"
 unset -f ps

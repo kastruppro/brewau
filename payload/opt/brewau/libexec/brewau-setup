@@ -477,7 +477,7 @@ settle_restored_app() {
 # operation lock held, which every staging run holds one of. Fails if an app has
 # to stay there. It can be killed anywhere too: the next run goes on from there.
 restore_apps() {
-  local tmp entry name app dir mark count recorded pattern result=0
+  local tmp entry name app dir mark count recorded pattern result=0 rc
   for tmp in "${BREWAU_STAGING_DIR}"/unlink-copy.?????? "${BREWAU_STAGING_DIR}"/prefix-links.??????; do
     [[ ! -e "${tmp}" ]] || rm -rf "${tmp}"
   done
@@ -491,8 +491,16 @@ restore_apps() {
     # The locks are released if only their holder was killed. Only root's
     # processes: anyone can put this path in a command line.
     pattern="$(sed 's/[][\.*^$+?(){}|]/\\&/g' <<<"${tmp}/")"
-    if pgrep -u "$(id -u)" -f -- "${pattern}" >/dev/null 2>&1; then
-      log "WARNING: another process still uses ${tmp}; leaving it alone"
+    # In a UTF-8 locale one process with other bytes in its arguments makes pgrep fail.
+    # Only exit status 1 means that nothing was found.
+    rc=0
+    LC_ALL=C pgrep -u "$(id -u)" -f -- "${pattern}" >/dev/null 2>&1 || rc=$?
+    if [[ ${rc} -ne 1 ]]; then
+      if [[ ${rc} -eq 0 ]]; then
+        log "WARNING: another process still uses ${tmp}; leaving it alone"
+      else
+        log "WARNING: could not check whether a process still uses ${tmp} (pgrep exit ${rc}); leaving it alone"
+      fi
       result=1
       continue
     fi
@@ -901,10 +909,18 @@ cmd_self_update() {
 # (`brew install --cask kastruppro/tap/brewau`): it still has steps to finish
 # in the prefix after the package's postinstall.
 homebrew_installing_brewau() {
-  local owner
+  local owner rc=0
   owner="$(stat -f%Su "${HOMEBREW_PREFIX_PATH}" 2>/dev/null)" || return 1
   [[ "${owner}" != "${BREWAU_USER}" && "${owner}" != "root" ]] || return 1
-  pgrep -u "${owner}" -f "Library/Homebrew/brew.rb" >/dev/null 2>&1
+  # As in restore_apps: a check that failed counts as running. Callers ask every
+  # second for at most 30 minutes, so say so only once.
+  LC_ALL=C pgrep -u "${owner}" -f "Library/Homebrew/brew.rb" >/dev/null 2>&1 || rc=$?
+  [[ ${rc} -ne 1 ]] || return 1
+  if [[ ${rc} -ne 0 && -z "${BREW_CHECK_FAILED:-}" ]]; then
+    BREW_CHECK_FAILED=1
+    log "WARNING: could not check whether Homebrew is running (pgrep exit ${rc}); assuming it is"
+  fi
+  return 0
 }
 
 # Taking the prefix over under that Homebrew would break its last steps, so a
