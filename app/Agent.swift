@@ -57,7 +57,7 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
                 // runs in a session of its own. The operation lock is held until the script has
                 // exited, as the scheduled jobs hold it for their whole run.
                 try requireRoot()
-                for signal in [SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGQUIT, SIGTTIN, SIGTTOU] { Darwin.signal(signal, SIG_IGN) }
+                for signal in terminalSignals { Darwin.signal(signal, SIG_IGN) }
                 guard let account = getpwnam("_brewau") else { throw BrewauError.message("_brewau is missing.") }
                 let finished: Int32? = try withFileLock(state.appendingPathComponent("operation.lock").path, nonblocking: true,
                                                          owner: (account.pointee.pw_uid, account.pointee.pw_gid)) {
@@ -188,19 +188,28 @@ private let config = root.appendingPathComponent("etc/brewau.conf")
         let marker = root.appendingPathComponent("etc/self-update.pid")
         try Data("\(getpid())\n".utf8).write(to: marker, options: .atomic)
         defer { try? FileManager.default.removeItem(at: marker) }
-        let child = Process()
-        child.executableURL = root.appendingPathComponent("libexec/brewau-setup")
-        child.arguments = now ? ["self-update", "--now"] : ["self-update"]
-        child.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-        child.currentDirectoryURL = URL(fileURLWithPath: "/")
-        child.standardInput = FileHandle.nullDevice
+        let setup = root.appendingPathComponent("libexec/brewau-setup")
+        let status: Int32
         BrewauLog.agent.notice("self-update started")
-        try child.run()
-        child.waitUntilExit()
-        if child.terminationStatus != 0 {
-            BrewauLog.agent.error("self-update failed: brewau-setup exited \(child.terminationStatus)")
+        if now {
+            // The lock must be held until brewau-setup has exited, whatever the terminal sends.
+            status = try runUninterrupted(setup.path, ["self-update", "--now"])
+        } else {
+            // launchd's job: ends on TERM, and its output goes straight to upgrade.log.
+            let child = Process()
+            child.executableURL = setup
+            child.arguments = ["self-update"]
+            child.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+            child.currentDirectoryURL = URL(fileURLWithPath: "/")
+            child.standardInput = FileHandle.nullDevice
+            try child.run()
+            child.waitUntilExit()
+            status = child.terminationStatus
+        }
+        if status != 0 {
+            BrewauLog.agent.error("self-update failed: brewau-setup exited \(status)")
             throw BrewauError.reported(ui: "Selvopdatering mislykkedes. Se loggen for detaljer.",
-                                       log: brewauLogLine("self-update", "brewau-setup self-update exited \(child.terminationStatus)"))
+                                       log: brewauLogLine("self-update", "brewau-setup self-update exited \(status)"))
         }
         BrewauLog.agent.notice("self-update finished")
     }

@@ -150,10 +150,11 @@ struct ProtectTrigger {
 }
 
 /// Starts a fixed root command in a session of its own, so nothing a terminal sends (^C,
-/// ^Z, a closed window) reaches it, with default signal handling, stdin and output on
-/// /dev/null, and waits for it to exit, however long that takes: the caller holds the
-/// operation lock for exactly that long. Returns its exit status (1 for a signal).
-func runDetached(_ path: String, _ arguments: [String]) throws -> Int32 {
+/// ^Z, a closed window) reaches it, with default signal handling, stdin on /dev/null and
+/// output on /dev/null or `relay`, and waits for it to exit, however long that takes: the
+/// caller holds the operation lock for exactly that long. Returns its exit status (1 for a signal).
+func runDetached(_ path: String, _ arguments: [String], relay: OutputRelay? = nil) throws -> Int32 {
+    defer { relay?.closeAll() }
     var attributes: posix_spawnattr_t?
     posix_spawnattr_init(&attributes)
     defer { posix_spawnattr_destroy(&attributes) }
@@ -164,13 +165,18 @@ func runDetached(_ path: String, _ arguments: [String]) throws -> Int32 {
     sigemptyset(&mask)
     posix_spawnattr_setsigdefault(&attributes, &defaults)
     posix_spawnattr_setsigmask(&attributes, &mask)
-    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT))
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
     defer { posix_spawn_file_actions_destroy(&actions) }
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
-    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+    if let relay {
+        posix_spawn_file_actions_adddup2(&actions, relay.childOutput, 1)
+        posix_spawn_file_actions_adddup2(&actions, relay.childErrors, 2)
+    } else {
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+    }
     posix_spawn_file_actions_addchdir_np(&actions, "/")
     let argv: [UnsafeMutablePointer<CChar>?] = ([path] + arguments).map { strdup($0) } + [nil]
     let envp: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), nil]
@@ -179,11 +185,96 @@ func runDetached(_ path: String, _ arguments: [String]) throws -> Int32 {
     let spawned = posix_spawn(&pid, path, &actions, &attributes, argv, envp)
     guard spawned == 0 else { throw BrewauError.message("Kunne ikke starte \(path) (\(spawned)).") }
     var status: Int32 = 0
-    while waitpid(pid, &status, 0) < 0 {
-        guard errno == EINTR else { throw BrewauError.message("Kunne ikke vente på \(path).") }
+    while true {
+        // The exit ends the loop, not the end of the output: a process the update leaves
+        // running can hold that open for good.
+        let ended = waitpid(pid, &status, relay == nil ? 0 : WNOHANG)
+        if ended == pid { break }
+        guard ended == 0 || errno == EINTR else { throw BrewauError.message("Kunne ikke vente på \(path).") }
+        _ = relay?.forward(timeout: 200)
     }
+    while relay?.forward(timeout: 0) == true {}
     // WIFEXITED / WEXITSTATUS, which Swift does not import.
     return status & 0x7f == 0 ? (status >> 8) & 0xff : 1
+}
+
+/// What a terminal sends: ^C, ^\, ^Z, a closed window, and reads or writes from the background.
+/// TERM is here too: sudo passes it on, and like ^C it would end the agent and release the
+/// operation lock while the work it started goes on.
+let terminalSignals = [SIGINT, SIGTERM, SIGHUP, SIGTSTP, SIGQUIT, SIGTTIN, SIGTTOU]
+let selfUpdateInterruptNotice = "brewau: Opdateringen kan ikke stoppes halvvejs; vent, til den er færdig."
+
+/// Runs an update that must not stop half-way, however the terminal it was started from behaves,
+/// and answers ^C with one line. The signals stay ignored afterwards: the agent then only exits.
+func runUninterrupted(_ path: String, _ arguments: [String], output: Int32 = STDOUT_FILENO, errors: Int32 = STDERR_FILENO) throws -> Int32 {
+    // PIPE: a reader that went away must not end the agent either.
+    for signal in terminalSignals + [SIGPIPE] { Darwin.signal(signal, SIG_IGN) }
+    let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    // The new line first, because the terminal has just shown ^C.
+    interrupt.setEventHandler { writeIgnoringErrors(Array("\n\(selfUpdateInterruptNotice)\n".utf8)[...], to: errors) }
+    interrupt.resume()
+    defer { interrupt.cancel() }
+    return try runDetached(path, arguments, relay: OutputRelay(output: output, errors: errors))
+}
+
+/// Passes a child's output on to the agent's own. The child never holds the terminal, so when
+/// that closes, only the agent's writes fail, and those do not matter.
+struct OutputRelay {
+    let childOutput: Int32, childErrors: Int32
+    private let channels: [(from: Int32, to: Int32)]
+
+    init(output: Int32, errors: Int32) throws {
+        var channels: [(from: Int32, to: Int32)] = [], childEnds: [Int32] = []
+        if isatty(output) == 1, isatty(errors) == 1 {
+            // A terminal of the child's own, so brew keeps its colors and progress, and output
+            // and errors keep their order.
+            var size = winsize(), from: Int32 = -1, end: Int32 = -1
+            _ = ioctl(output, TIOCGWINSZ, &size)
+            guard openpty(&from, &end, nil, nil, &size) == 0 else { throw BrewauError.message("Kunne ikke åbne en terminal til opdateringen.") }
+            // The real terminal turns \n into \r\n; once is enough.
+            var settings = termios()
+            tcgetattr(end, &settings)
+            settings.c_oflag &= ~tcflag_t(OPOST)
+            tcsetattr(end, TCSANOW, &settings)
+            channels = [(from, output)]
+            childEnds = [end, end]
+        } else {
+            for to in [output, errors] {
+                var ends: [Int32] = [-1, -1]
+                guard pipe(&ends) == 0 else { throw BrewauError.message("Kunne ikke videresende opdateringens output.") }
+                channels.append((ends[0], to))
+                childEnds.append(ends[1])
+            }
+        }
+        self.channels = channels
+        (childOutput, childErrors) = (childEnds[0], childEnds[1])
+    }
+    /// Passes on what is there, waiting at most `timeout` milliseconds for something to come.
+    func forward(timeout: Int32) -> Bool {
+        var waiting = channels.map { pollfd(fd: $0.from, events: Int16(POLLIN), revents: 0) }
+        guard poll(&waiting, nfds_t(waiting.count), timeout) > 0 else { return false }
+        var bytes = [UInt8](repeating: 0, count: 65536), found = false
+        for (index, channel) in channels.enumerated() where waiting[index].revents != 0 {
+            let count = read(channel.from, &bytes, bytes.count)
+            guard count > 0 else { continue }
+            found = true
+            writeIgnoringErrors(bytes[..<count], to: channel.to)
+        }
+        return found
+    }
+    func closeAll() { for descriptor in Set(channels.map(\.from) + [childOutput, childErrors]) { close(descriptor) } }
+}
+
+func writeIgnoringErrors(_ bytes: ArraySlice<UInt8>, to descriptor: Int32) {
+    var rest = bytes
+    while !rest.isEmpty {
+        let written = rest.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        if written < 0 {
+            if errno == EINTR { continue }
+            return
+        }
+        rest = rest.dropFirst(written)
+    }
 }
 
 enum BrewauError: LocalizedError {

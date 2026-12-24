@@ -97,6 +97,12 @@ due. Scans and upgrades share a POSIX file
 lock. A crash does not leave a permanently held lock. A scan or upgrade asked for by
 hand while the lock is held does not start and leaves one line in `upgrade.log`.
 
+`sudo brewau self-update` cannot be stopped half-way: the helper ignores ^C, ^Z, a
+closed window and TERM, answers ^C with one line, and holds the lock until
+`brewau-setup` has exited. It passes the output on itself, so a terminal that goes away
+does not fail the update's own writes. Only `kill -9` on the helper still ends it early.
+The scheduled self-update job still ends on TERM.
+
 A value in `brewau.conf` that cannot be used falls back as in the shell layer, so the
 scheduler keeps running: an unknown `UPGRADE_MODE` or an invalid entry in
 `UPGRADE_TIMES` disables upgrades, anything else uses its default. The settings window

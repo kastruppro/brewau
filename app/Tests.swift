@@ -421,6 +421,66 @@ import Darwin
         check(try runDetached("/bin/sh", ["-c", "kill -INT $$; exit 0"]) == 1, "Ignored signals are reset to default in the child")
         signal(SIGINT, SIG_DFL)
 
+        // --- sudo brewau self-update: the agent stays until brewau-setup has exited -----
+        // Everything readable now, without waiting for the writer to close.
+        func available(_ descriptor: Int32) -> String {
+            var text = Data(), bytes = [UInt8](repeating: 0, count: 65536)
+            var waiting = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            while poll(&waiting, 1, 100) > 0 {
+                let count = read(descriptor, &bytes, bytes.count)
+                guard count > 0 else { break }
+                text.append(contentsOf: bytes[0..<count])
+            }
+            return String(decoding: text, as: UTF8.self)
+        }
+        func terminal() -> (screen: Int32, tty: Int32) {
+            var screen: Int32 = -1, tty: Int32 = -1
+            check(openpty(&screen, &tty, nil, nil, nil) == 0, "A test terminal")
+            return (screen, tty)
+        }
+        let finishedMark = work.appendingPathComponent("self-update-finished")
+        func finished() -> Bool {
+            defer { try? FileManager.default.removeItem(at: finishedMark) }
+            return FileManager.default.fileExists(atPath: finishedMark.path)
+        }
+        // Prints like brewau-setup, which also ends at the first write that fails.
+        let steps = "set -e; for i in 1 2 3; do echo \"step $i\"; echo \"warning $i\" >&2; done; "
+
+        let closed = terminal()
+        close(closed.screen)
+        let bashStatus = try runUninterrupted("/bin/bash", ["-c", steps + "touch '\(finishedMark.path)'"], output: closed.tty, errors: closed.tty)
+        check(bashStatus == 0 && finished(), "A closed terminal does not stop brewau-setup half-way (\(bashStatus))")
+        let rubyStatus = try runUninterrupted("/usr/bin/ruby", ["-e", "3.times { |i| puts i; $stdout.flush }; File.write('\(finishedMark.path)', '')"], output: closed.tty, errors: closed.tty)
+        check(rubyStatus == 0 && finished(), "nor brew, which is Ruby (\(rubyStatus))")
+        close(closed.tty)
+        var gone: [Int32] = [-1, -1]
+        check(pipe(&gone) == 0, "A test pipe")
+        close(gone[0])
+        let pipeStatus = try runUninterrupted("/bin/bash", ["-c", steps + "touch '\(finishedMark.path)'"], output: gone[1], errors: gone[1])
+        check(pipeStatus == 0 && finished(), "nor does a reader that went away (\(pipeStatus))")
+        close(gone[1])
+
+        let window = terminal()
+        check(try runUninterrupted("/bin/bash", ["-c", "[ -t 1 ] && [ -t 2 ] && " + steps], output: window.tty, errors: window.tty) == 0, "In a terminal the update still writes to one, for colors and progress")
+        let shown = available(window.screen)
+        check(shown == (1...3).map { "step \($0)\r\nwarning \($0)\r\n" }.joined(), "The output is shown as before, in order: \(shown.debugDescription)")
+        var out: [Int32] = [-1, -1], err: [Int32] = [-1, -1]
+        check(pipe(&out) == 0 && pipe(&err) == 0, "Two test pipes")
+        check(try runUninterrupted("/bin/bash", ["-c", "[ ! -t 1 ] && " + steps + "exit 7"], output: out[1], errors: err[1]) == 7, "The exit status is passed on")
+        let redirected = (available(out[0]), available(err[0]))
+        check(redirected == ("step 1\nstep 2\nstep 3\n", "warning 1\nwarning 2\nwarning 3\n"), "Redirected output and errors stay apart: \(redirected)")
+
+        // The child sends its parent what a terminal sends; this process is that parent.
+        let interrupted = try runUninterrupted("/bin/bash", ["-c", "for s in HUP QUIT TSTP TTIN TTOU TERM INT; do kill -$s $PPID; done; sleep 0.5; touch '\(finishedMark.path)'"],
+                                               output: out[1], errors: err[1])
+        check(interrupted == 0 && finished(), "Ctrl-C, Ctrl-Z, a closed window and TERM do not end the agent before the update")
+        let explained = available(err[0])
+        check(explained == "\n" + selfUpdateInterruptNotice + "\n", "Ctrl-C is answered with one line: \(explained.debugDescription)")
+        check(try runUninterrupted("/usr/bin/perl", ["-e", "exit scalar grep { ($SIG{$_} || '') eq 'IGNORE' } qw(INT TERM HUP QUIT TSTP TTIN TTOU PIPE)"], output: out[1], errors: err[1]) == 0,
+              "The update itself runs with default signal handling")
+        for signal in terminalSignals + [SIGPIPE] { Darwin.signal(signal, SIG_DFL) }
+        for descriptor in [window.screen, window.tty] + out + err { close(descriptor) }
+
         let standingBlock = try RunResult.decode(Data(#"{"upgraded":[],"failed":[],"blocked":[{"name":"parallels","kind":"cask","version":"26.2.1","reason":"app-management","installed":"x"}],"errors":[],"finished":"2026-11-09T04:00:00Z","job":"upgrade","status":"blocked","reason":"app-management"}"#.utf8))
         check(!standingBlock.isFailure, "A standing block is not a failure")
         check(standingBlock.danishHeadline == "1 app er blokeret af macOS", "A standing block keeps its headline")
