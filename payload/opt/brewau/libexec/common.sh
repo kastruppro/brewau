@@ -13,6 +13,8 @@ BREWAU_PATHS_D="/etc/paths.d/10-brewau"
 BREWAU_CONF="${BREWAU_ROOT}/etc/brewau.conf"
 BREWAU_VAR="${BREWAU_ROOT}/var"
 BREWAU_HOME="${BREWAU_VAR}/home"
+BREWAU_ROOT_HOME="/var/root"
+BREWAU_ROOT_CACHE="${BREWAU_VAR}/root-cache"
 BREWAU_TMP="${BREWAU_VAR}/tmp"
 # Where root stages copies of apps: only root can change anything there, unlike
 # /Applications, where admins can rename what root is working on.
@@ -1240,6 +1242,10 @@ brewau_brew_worker() {
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
     my $stop = 0;
     local $SIG{TERM} = sub { $stop = 143 };
+    # Ctrl-C or a closed terminal does not reach brew, which gets its own group below.
+    for my $name (qw(INT HUP QUIT)) {
+      $SIG{$name} = sub { $stop = 143 } unless ($SIG{$name} || "") eq "IGNORE";
+    }
     pipe(my $ready, my $start) or die "brewau: could not prepare brew: $!\n";
     my $pid = fork();
     die "brewau: could not start brew: $!\n" unless defined $pid;
@@ -1314,16 +1320,177 @@ brewau_refresh_completions() {
   }
 }
 
-# Run brew as root, for `brew services` on ALLOWED_SERVICES (system daemons).
-# Homebrew permits root only for `brew services`. Root gets its own HOME and
-# temp directory so it never leaves root-owned files where _brewau works.
+# Homebrew loads system and prefix configuration before it chooses the user
+# config directory. Mirror that part of its loader without sourcing the files.
+brewau_service_cache_env() {
+  local file line
+  for file in "$@"; do
+    [[ -e "${file}" ]] || continue
+    [[ -f "${file}" && -r "${file}" ]] || return 1
+    while read -r line; do
+      case "${line}" in
+        HOMEBREW_CACHE=*)
+          echo "brewau: remove HOMEBREW_CACHE from ${file} for system services to use the private root cache" >&2
+          return 1
+          ;;
+        HOMEBREW_XDG_CONFIG_HOME=*) brew_xdg="${line#*=}" ;;
+      esac
+    done <"${file}" || return 1
+  done
+}
+
+brewau_root_cache_parents() {
+  local dir="$1" parent="${1%/*}" unsafe
+  if [[ "${dir}" != / ]]; then
+    brewau_root_cache_parents "${parent:-/}" || return 1
+  fi
+  unsafe="$(find -P "${dir}" -maxdepth 0 \( ! -type d -o ! -user root -o -acl -o -perm -020 -o -perm -002 \) -print)" || return 1
+  [[ -z "${unsafe}" ]] || {
+    echo "brewau: unsafe root Homebrew cache directory ${dir}" >&2
+    return 1
+  }
+}
+
+brewau_root_cache() {
+  local step="$1" brew_xdg="" unsafe dir
+  if [[ "${step}" != init ]]; then
+    cd / || return 1
+    brewau_service_cache_env "${BREWAU_BREW_ENV}" "${HOMEBREW_PREFIX_PATH}/etc/homebrew/brew.env" || return 1
+    brewau_service_cache_env "${BREWAU_ROOT_HOME}/.homebrew/brew.env" "${brew_xdg:+${brew_xdg}/homebrew/brew.env}" || return 1
+    [[ "${step}" != check-env ]] || return 0
+  fi
+  brewau_root_cache_parents "${BREWAU_ROOT_CACHE%/*}" || return 1
+  for dir in "${BREWAU_ROOT_CACHE}" "${BREWAU_ROOT_CACHE}/api" "${BREWAU_ROOT_CACHE}/api/internal"; do
+    if [[ "${step}" == init && ! -e "${dir}" && ! -L "${dir}" ]]; then
+      install -d -o root -g wheel -m 0700 "${dir}" || return 1
+    fi
+    unsafe="$(find -P "${dir}" -maxdepth 0 \( ! -type d -o ! -user root -o ! -group wheel -o ! -perm 0700 -o -acl \) -print)" || return 1
+    [[ -z "${unsafe}" ]] || {
+      echo "brewau: unsafe root Homebrew cache directory ${dir}" >&2
+      return 1
+    }
+  done
+  # Homebrew makes more directories in here with mode 0755. The three above keep others out.
+  unsafe="$(find -P -x "${BREWAU_ROOT_CACHE}" \( ! -user root -o -acl -o -perm -020 -o -perm -002 -o \
+    \( -type d ! -group wheel \) -o \
+    \( ! -type d \( ! -type f -o ! -links 1 \) \) \) -print -quit)" || return 1
+  [[ -z "${unsafe}" ]] || {
+    echo "brewau: unsafe root Homebrew cache entry ${unsafe}" >&2
+    return 1
+  }
+  if [[ "${step}" == stage ]]; then
+    # Left by a copy that was killed. operation.lock is held, so no other copy is running.
+    find -P "${BREWAU_ROOT_CACHE}/api" -maxdepth 2 -type f -user root -name '.api-????????' -exec rm -f {} + || return 1
+    brewau_stage_root_api "${BREWAU_HOME}/Library/Caches/Homebrew/api" "${BREWAU_ROOT_CACHE}/api" || return 1
+  fi
+}
+
+brewau_stage_root_api() {
+  # Anchor each open to its directory descriptor so source symlinks are never
+  # followed, including if a parent is renamed while the cache is being read.
+  /usr/bin/perl -MFcntl=:DEFAULT -MFile::Temp=tempfile -MFile::Copy=copy -MFile::Compare=compare -e '
+    my ($source, $dest) = @ARGV;
+    sub enter_dir {
+      my ($name, $path) = @_;
+      sysopen(my $dir, $name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        or die "brewau: cannot open API cache directory $path: $!\n";
+      chdir($dir) or die "brewau: cannot enter $path: $!\n";
+    }
+
+    chdir("/") or die $!;
+    my $path = "";
+    for my $part (split(m{/}, substr($source, 1))) {
+      $path .= "/$part";
+      enter_dir($part, $path);
+    }
+
+    for my $subdir ("", "internal") {
+      if ($subdir ne "") {
+        last unless lstat($subdir) || !$!{ENOENT};
+        $source .= "/$subdir";
+        $dest .= "/$subdir";
+        enter_dir($subdir, $source);
+      }
+      opendir(my $dir, ".") or die "brewau: cannot list $source: $!\n";
+      while (defined(my $name = readdir($dir))) {
+        next unless $name =~ /\.jws\.json\z/;
+        my $file = "$source/$name";
+        lstat($name) && -f _ && (lstat(_))[3] == 1
+          or die "brewau: unsafe signed API cache file $file\n";
+        sysopen(my $input, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+          or die "brewau: cannot open $file: $!\n";
+        -f $input && (stat($input))[3] == 1
+          or die "brewau: unsafe signed API cache file $file\n";
+
+        my $target = "$dest/$name";
+        my ($output, $temp) = tempfile(".api-XXXXXXXX", DIR => $dest, UNLINK => 1);
+        copy($input, $output) && close($output)
+          or die "brewau: cannot copy $file: $!\n";
+        next if -f $target && compare($temp, $target) == 0;
+        rename($temp, $target) or die "brewau: cannot publish $target: $!\n";
+      }
+    }
+  ' "$@"
+}
+
+brewau_run_root_cache() {
+  /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash -p -c '
+    source "$1" || exit 1
+    brewau_root_cache "$2"
+  ' bash "${BREWAU_ROOT}/libexec/common.sh" "$1"
+}
+
+brewau_preflight_service_cache() (
+  local formula="$1" brew_xdg="" config owner_config rc=0
+  local info=(info)
+  brewau_service_cache_env "${BREWAU_BREW_ENV}" "${HOMEBREW_PREFIX_PATH}/etc/homebrew/brew.env" || return 1
+  owner_config="${BREWAU_HOME}/.homebrew"
+  [[ -z "${brew_xdg}" ]] || owner_config="${brew_xdg}/homebrew"
+  cd / || return 1
+
+  # brew.env overrides the inherited cache variable. Retain the owner's other
+  # settings and trust decisions in an invocation-specific config directory.
+  config="$(mktemp -d "${BREWAU_TMP}/service-config.XXXXXX")" || return 1
+  trap 'rm -rf -- "${config}"' EXIT
+  mkdir "${config}/homebrew" || return 1
+  if [[ -f "${owner_config}/brew.env" ]]; then
+    # In a UTF-8 locale sed stops at a comment in another encoding.
+    LC_ALL=C sed '/^[[:blank:]]*HOMEBREW_CACHE=/d' "${owner_config}/brew.env" >"${config}/homebrew/brew.env" || return 1
+  fi
+  if [[ -f "${owner_config}/trust.json" ]]; then
+    cp "${owner_config}/trust.json" "${config}/homebrew/trust.json" || return 1
+  fi
+  [[ -z "${formula}" ]] || info+=(--json=v2 --formula "${formula}")
+  # Not cancelled by brewau stop: after an upgrade the old daemon must still be restarted.
+  local BREWAU_OPERATION=""
+  local BREWAU_SERVICE_CONFIG="${config}"
+  local BREWAU_SERVICE_CACHE="${BREWAU_HOME}/Library/Caches/Homebrew"
+  (_brewau_exec_brew "${BREWAU_USER}" 300 "${info[@]}" >/dev/null) || rc=$?
+  if [[ ${rc} == 124 || ${rc} == 125 ]]; then
+    echo "brewau: Homebrew did not finish within 5 minutes while loading its package data for ${formula:-the system services}, so it was stopped and the service command was not run. Check the network connection, then try again." >&2
+  fi
+  return "${rc}"
+)
+
+# Both callers hold operation.lock through the preflight, service action and cleanup.
 brewau_exec_brew_as_root() {
-  _brewau_exec_brew root 0 "$@"
+  local action="$1" formula="$2" rc=0 BREWAU_SERVICE_CACHE="${BREWAU_ROOT_CACHE}"
+  local BREWAU_PASSTHROUGH_ENV="${BREWAU_PASSTHROUGH_ENV} HOMEBREW_NO_AUTO_UPDATE=1"
+  shift 2
+  brewau_run_root_cache check-env || return
+  brewau_preflight_service_cache "${formula}" || return
+  brewau_run_root_cache stage || return
+
+  (_brewau_exec_brew root 0 "$@") || rc=$?
+  case "${action}" in
+    start | restart) brewau_release_service_keg "${formula}" >&2 ;;
+  esac
+  return "${rc}"
 }
 
 _brewau_exec_brew() {
   local as="$1" timeout="$2" home="${BREWAU_HOME}" tmp="${BREWAU_TMP}" forbidden_taps="${BREWAU_FORBIDDEN_TAPS_CACHE}"
-  local sudo=() command=(exec) forbidden_formulae forbidden_casks
+  local sudo=() cache=() command=(exec) forbidden_formulae forbidden_casks
   shift 2
   cd / || exit 1
   # sudo already never lowers the umask below 022; do not rely on its config.
@@ -1334,9 +1501,15 @@ _brewau_exec_brew() {
   forbidden_formulae="$(brewau_forbidden_names "${FORBIDDEN_FORMULAE}")" || exit 1
   forbidden_casks="$(brewau_forbidden_names "${FORBIDDEN_CASKS}")" || exit 1
   if [[ "${as}" == "root" ]]; then
-    home="/var/root"
+    home="${BREWAU_ROOT_HOME}"
     tmp="/private/tmp"
     sudo=(/usr/bin/sudo -n)
+  fi
+  if [[ -n "${BREWAU_SERVICE_CACHE:-}" ]]; then
+    cache=(HOMEBREW_CACHE="${BREWAU_SERVICE_CACHE}")
+  fi
+  if [[ -n "${BREWAU_SERVICE_CONFIG:-}" ]]; then
+    cache+=(XDG_CONFIG_HOME="${BREWAU_SERVICE_CONFIG}")
   fi
   if [[ "${as}" != root && -n "${BREWAU_OPERATION}" ]]; then
     command=(brewau_brew_worker "${timeout}" "${BREWAU_STATE_DIR}" "${BREWAU_OPERATION}")
@@ -1361,6 +1534,7 @@ _brewau_exec_brew() {
     HOMEBREW_FORBIDDEN_CASKS="${forbidden_casks}" \
     HOMEBREW_FORBIDDEN_TAPS="${forbidden_taps}" \
     ${BREWAU_PASSTHROUGH_ENV} \
+    ${cache[@]+"${cache[@]}"} \
     "${HOMEBREW_BIN}" "$@"
 }
 

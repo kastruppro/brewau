@@ -41,6 +41,17 @@ reported again as new bugs. Add evidence when an entry changes.
   entry, and an identical entry an administrator set on purpose cannot be told apart from
   brewau's old pin. Mixed ACLs are left alone and reported. Do not report this window as new.
 
+- **Root services use their own private Homebrew cache** (review of `a8902aa`/`3ce8b50`,
+  2026-12-09). Homebrew 7.0.20 refuses to download its API cache as root on a prefix root does not
+  own. brewau copies only the signed API payloads from `_brewau`'s fixed default cache into a
+  root-owned cache and runs root `brew services` with that cache; root never reads or writes
+  `_brewau`'s cache in place. If an administrator sets `HOMEBREW_CACHE` in root's or the system's
+  `brew.env`, brewau stops with a message instead of following it: that is an administrator's
+  configuration, not something a brewau user can set. Do not report brew.env overrides by
+  administrators as a brewau bug. Checked against the Homebrew 7.0.22 source on 2026-12-24: root
+  still may not download, and needs only `api/internal/packages.<system>.jws.json`; the
+  `.payload` and `.payload.index` files next to it are optional and root does not write them.
+
 - **A changed app can be recorded as trusted after an interrupted run** (audit follow-up
   2026-12-22, also reproduced on `cd85048`). Known and still open: if brewau is killed between
   cleaning staging and the signature check, or a job runs before the repair, `brewau_record_app`

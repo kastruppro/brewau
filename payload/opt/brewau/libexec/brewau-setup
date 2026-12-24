@@ -146,6 +146,7 @@ deny_user() {
 
 ensure_dirs() {
   install -d -o root -g wheel -m 0755 "${BREWAU_ROOT}" "${BREWAU_ROOT}/etc" "${BREWAU_VAR}"
+  brewau_root_cache init || brewau_die "could not initialize ${BREWAU_ROOT_CACHE}"
   install -d -o "${BREWAU_USER}" -g "${BREWAU_GROUP}" -m 0755 \
     "${BREWAU_HOME}" "${BREWAU_LOG_DIR}" "${BREWAU_STATE_DIR}" "${BREWAU_APP_STATE_DIR}"
   # Private replacement for the shared, world-writable /tmp.

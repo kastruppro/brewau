@@ -421,6 +421,8 @@ uninstall_staged() (
   BREWAU_PATHS_D="${WORK}/none" NEWSYSLOG_CONF="${WORK}/none"
   mkdir -p "${BREWAU_ROOT}/etc" "${HOMEBREW_PREFIX_PATH}"
   /bin/mv "${STAGED}" "${BREWAU_STAGING_DIR}" || return 1
+  # The root services' cache is next to the staged apps.
+  mkdir -m 700 "${BREWAU_STAGING_DIR}/root-cache" || return 1
   id -un >"${ORIGINAL_OWNER_FILE}"
   # Never touch anything outside the test directory.
   rm() { local arg; for arg in "$@"; do [[ "${arg}" != "${WORK}"/* ]] || /bin/rm -rf "${arg}"; done; }

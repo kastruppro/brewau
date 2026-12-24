@@ -753,6 +753,240 @@ check "no" "$(newer 0.6.1 0.6.1)" "the same version is not newer"
 check "no" "$(newer 0.6.0 0.6.1)" "an older one is not"
 check "no" "$(newer 0.7.0-beta 0.6.1)" "anything but numbers is never newer"
 
+# --- root service API cache ---------------------------------------------------
+check yes "$([[ "${BREWAU_ROOT_CACHE}" == "${BREWAU_ROOT}/"* ]] && echo yes)" "uninstall removes the root cache with brewau's own directory"
+service_cache_fixture() (
+  local scenario="$1" fixture="${WORK}/service-cache"
+  WORK="$(cd "${WORK}" && pwd -P)"
+  fixture="${WORK}/service-cache"
+  rm -rf "${fixture}"
+  mkdir -p "${fixture}/var"
+  BREWAU_USER="$(id -un)"
+  BREWAU_HOME="${fixture}/service home"
+  BREWAU_ROOT_HOME="${fixture}/root home"
+  BREWAU_ROOT_CACHE="${fixture}/var/root-cache"
+  BREWAU_TMP="${fixture}/service-tmp"
+  BREWAU_BREW_ENV="${fixture}/system.env"
+  HOMEBREW_BIN="${fixture}/fake-brew"
+  BREWAU_FORBIDDEN_TAPS_CACHED=1
+  BREWAU_OPERATION=""
+  local owner_cache="${BREWAU_HOME}/Library/Caches/Homebrew"
+  local signed="packages.arm64_golden_gate.jws.json"
+  mkdir -p "${owner_cache}/api/internal" "${BREWAU_HOME}/.homebrew" "${BREWAU_ROOT_HOME}/.homebrew" "${BREWAU_TMP}"
+  printf 'HOMEBREW_CACHE=%s\nHOMEBREW_NO_AUTO_UPDATE=1\n' "${fixture}/wrong-cache" >"${BREWAU_HOME}/.homebrew/brew.env"
+  printf '%s\n' '{"trustedtaps":["vendor/tap"]}' >"${BREWAU_HOME}/.homebrew/trust.json"
+  printf '%s\n' 'owner-only derived data' >"${owner_cache}/api/internal/executables.txt"
+  : >"${WORK}/cache-calls"
+  cat >"${fixture}/fake-sudo" <<'SUDO'
+#!/bin/bash
+[[ "$1" == -n ]] || exit 1
+shift
+exec "$@"
+SUDO
+  cat >"${HOMEBREW_BIN}" <<'BREW'
+#!/bin/bash
+set -eu
+work="${0%/*}"
+log="${work%/*}/cache-calls"
+owner_home="${work}/service home"
+owner_cache="${owner_home}/Library/Caches/Homebrew"
+cache="${HOMEBREW_CACHE}"
+api="${cache}/api/internal/packages.arm64_golden_gate.jws.json"
+[[ "${HOMEBREW_NO_AUTO_UPDATE}" == 1 ]] || exit 11
+case "$*" in
+  info | "info --json=v2 --formula tailscale")
+    [[ "${USER}" == "$(id -un)" && "${HOME}" == "${owner_home}" && "${cache}" == "${owner_cache}" ]] || exit 12
+    settings="${XDG_CONFIG_HOME}/homebrew"
+    [[ "$(LC_ALL=C grep -v '^#' "${settings}/brew.env")" == HOMEBREW_NO_AUTO_UPDATE=1 ]] || exit 12
+    cmp -s "${settings}/trust.json" "${owner_home}/.homebrew/trust.json" || exit 12
+    echo "$*" >>"${log}"
+    if [[ -e "${work}/failed-cache-preflight" ]]; then exit 13; fi
+    if [[ -e "${work}/hanging-cache-preflight" ]]; then
+      [[ ! -e "${work}/resist-int" ]] || trap '' INT
+      sleep 60 &
+      echo "$$ $!" >"${work%/*}/hanging-pids"
+      wait
+      sleep 60
+    fi
+    if [[ ! -s "${api}" ]]; then
+      printf '%s\n' 'populated API as owner' >>"${log}"
+      printf '%s\n' 'cached API' >"${api}"
+    fi
+    ;;
+  "services start tailscale" | "services list")
+    [[ "${USER}" == root && "${HOME}" == "${work}/root home" && "${TMPDIR}" == /private/tmp &&
+       "${cache}" == "${work}/var/root-cache" && "$(umask)" == 0022 ]] || exit 14
+    cmp -s "${owner_cache}/api/internal/${api##*/}" "${api}" || exit 14
+    [[ -e "${cache}/bootsnap" || ! -e "${cache}/api/internal/executables.txt" ]] || exit 14
+    mkdir -p "${cache}/bootsnap/key" "${cache}/tool-selection"
+    printf '%s\n' 'derived by root' >"${cache}/api/internal/executables.txt"
+    echo "root $*" >>"${log}"
+    if [[ -e "${work}/failed-root-service" ]]; then exit 19; fi
+    ;;
+  *) exit 15 ;;
+esac
+BREW
+  chmod +x "${fixture}/fake-sudo" "${HOMEBREW_BIN}"
+  # Exercise the actual filesystem checks with this user's UID and group, and
+  # treat the fixture as the trusted root so the test needs no sudo.
+  eval "$(declare -f brewau_root_cache brewau_root_cache_parents |
+    sed -e "s/-user root/-user $(id -u)/g" -e "s/-group wheel/-group $(id -g)/g" \
+      -e 's/ -o root -g wheel / /g' -e 's/"${dir}" != \//"${dir}" != "${fixture}"/')"
+  eval "$(declare -f _brewau_exec_brew | sed "s#/usr/bin/sudo#${fixture}/fake-sudo#")"
+  brewau_run_root_cache() { brewau_root_cache "$@"; }
+  brewau_release_service_keg() { echo "handed back $1" >>"${WORK}/cache-calls"; }
+  brewau_root_cache init || return
+  case "${scenario}" in
+    init) stat -f '%Lp' "${BREWAU_ROOT_CACHE}" "${BREWAU_ROOT_CACHE}/api" "${BREWAU_ROOT_CACHE}/api/internal"; return ;;
+    writable) chmod g+w "${BREWAU_ROOT_CACHE}" ;;
+    parent-writable) chmod g+w "${BREWAU_ROOT_CACHE%/*}" ;;
+    acl) chmod +a 'everyone allow read' "${BREWAU_ROOT_CACHE}/api" ;;
+    link) mv "${BREWAU_ROOT_CACHE}" "${fixture}/target"; ln -s "${fixture}/target" "${BREWAU_ROOT_CACHE}" ;;
+    derived-link) ln -s "${fixture}/outside" "${BREWAU_ROOT_CACHE}/api/formula_names.txt" ;;
+    source-link) ln -s "${owner_cache}/api/internal/executables.txt" "${owner_cache}/api/unsafe.jws.json" ;;
+    source-directory-link)
+      mv "${owner_cache}/api/internal" "${owner_cache}/other"
+      printf 'cached API\n' >"${owner_cache}/other/${signed}"
+      ln -s "${owner_cache}/other" "${owner_cache}/api/internal"
+      ;;
+    source-fifo) mkfifo "${owner_cache}/api/unsafe.jws.json" ;;
+    root-env) printf ' HOMEBREW_CACHE=%s\n' "${fixture}/wrong" >"${BREWAU_ROOT_HOME}/.homebrew/brew.env" ;;
+    system-env) printf 'HOMEBREW_CACHE=%s\n' "${fixture}/wrong" >"${BREWAU_BREW_ENV}" ;;
+    xdg-root-env)
+      mkdir -p "${fixture}/xdg/homebrew"
+      printf 'HOMEBREW_XDG_CONFIG_HOME=%s\n' "${fixture}/xdg" >"${BREWAU_BREW_ENV}"
+      printf 'HOMEBREW_CACHE=%s\n' "${fixture}/wrong" >"${fixture}/xdg/homebrew/brew.env"
+      ;;
+    latin1) printf '# caf\351\n' >>"${BREWAU_HOME}/.homebrew/brew.env"; export LC_ALL=en_US.UTF-8 ;;
+    nested-writable) mkdir "${BREWAU_ROOT_CACHE}/bootsnap"; chmod 775 "${BREWAU_ROOT_CACHE}/bootsnap" ;;
+    readable) chmod 755 "${BREWAU_ROOT_CACHE}/api/internal" ;;
+    leftover)
+      touch "${BREWAU_ROOT_CACHE}/api/.api-abcdefgh" "${BREWAU_ROOT_CACHE}/api/internal/.api-ABCDEF_1" \
+        "${BREWAU_ROOT_CACHE}/api/.api-other"
+      mkdir -m 700 "${BREWAU_ROOT_CACHE}/api/.api-folder00"
+      ;;
+    stopped)
+      # brewau stop was requested while the formula was being upgraded.
+      BREWAU_STATE_DIR="${fixture}"
+      BREWAU_OPERATION=123.456
+      printf %s "${BREWAU_OPERATION}" >"${fixture}/stop.${BREWAU_OPERATION}"
+      eval "$(declare -f brewau_brew_worker | sed 's/\$st\[4\] == 0/$st[4] == $>/')"
+      if brewau_brew_worker 0 "${BREWAU_STATE_DIR}" "${BREWAU_OPERATION}" /usr/bin/true; then return 17; fi
+      ;;
+    hang | interrupt)
+      touch "${fixture}/hanging-cache-preflight"
+      [[ "${scenario}" == interrupt ]] || touch "${fixture}/resist-int"
+      # The real limit is only recorded; the test cannot wait that long.
+      brewau_bound_update() {
+        echo "limit $1" >>"${WORK}/cache-calls"
+        [[ "${scenario}" == interrupt ]] || set -- 3 "${@:2}"
+        brewau_brew_worker "$1" "" "" "${@:2}"
+      }
+      ;;
+    fail) touch "${fixture}/failed-cache-preflight" ;;
+    root-fail) touch "${fixture}/failed-root-service" ;;
+  esac
+  if [[ "${scenario}" == list ]]; then
+    brewau_exec_brew_as_root list "" services list || return
+  else
+    brewau_exec_brew_as_root start tailscale services start tailscale || return
+  fi
+  [[ "$(cat "${owner_cache}/api/internal/executables.txt")" == 'owner-only derived data' &&
+     "$(cat "${BREWAU_ROOT_CACHE}/api/internal/executables.txt")" == 'derived by root' &&
+     ! -e "${fixture}/wrong-cache" ]] || return 16
+  case "${scenario}" in
+    twice)
+      brewau_exec_brew_as_root stop tailscale services list && brewau_root_cache init || return
+      cd "${BREWAU_ROOT_CACHE}" && stat -f '%Lp %N' . api api/internal bootsnap bootsnap/key tool-selection
+      return
+      ;;
+    leftover) (cd "${BREWAU_ROOT_CACHE}/api" && find . -name '.api-*' | sort); return ;;
+  esac
+  cat "${WORK}/cache-calls"
+)
+check $'700\n700\n700' "$(service_cache_fixture init)" "setup creates private root cache directories"
+check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot services start tailscale\nhanded back tailscale' \
+  "$(service_cache_fixture cold)" "cold root services use copied signatures and keep derived writes in root's cache"
+check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot services start tailscale\nhanded back tailscale' \
+  "$(service_cache_fixture latin1 2>&1)" "a comment in brew.env that is not UTF-8 does not stop a root service"
+check $'700 .\n700 api\n700 api/internal\n755 bootsnap\n755 bootsnap/key\n755 tool-selection' "$(service_cache_fixture twice 2>&1)" \
+  "directories Homebrew creates in the root cache do not stop the next service command or setup"
+check $'./.api-folder00\n./.api-other' "$(service_cache_fixture leftover 2>&1)" "a copy removes what a killed one left behind"
+check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot services start tailscale\nhanded back tailscale' \
+  "$(service_cache_fixture stopped 2>&1)" "a stop request after an upgrade does not keep the old daemon running"
+check $'info\npopulated API as owner\nroot services list' "$(service_cache_fixture list)" \
+  "list warms the API without serializing installed formulae"
+check 19 "$(service_cache_fixture root-fail; echo "$?")" "root Homebrew failure survives keg hand-back"
+check $'info --json=v2 --formula tailscale\npopulated API as owner\nroot services start tailscale\nhanded back tailscale' \
+  "$(cat "${WORK}/cache-calls")" "keg hand-back still runs when root Homebrew fails"
+check 13 "$(service_cache_fixture fail; echo "$?")" "cache preparation errors propagate"
+check 'info --json=v2 --formula tailscale' "$(cat "${WORK}/cache-calls")" \
+  "a failed cache preparation never starts the root service or hands back its keg"
+# The whole way a terminal command goes: under the operation lock, in its own process group.
+BREWAU_STATE_DIR="${WORK}/lock-state"
+mkdir "${BREWAU_STATE_DIR}"
+eval "$(sed -n '/^passthrough_env() {/,/^}/p; /^with_operation_lock() {/,/^}/p' "${HERE}/../payload/opt/brewau/libexec/brew-policy")"
+hanging_service() {
+  rm -f "${WORK}/hanging-pids"
+  {
+    printf 'source %q\nWORK=%q\n' "${HERE}/../payload/opt/brewau/libexec/common.sh" "${WORK}"
+    declare -f service_cache_fixture
+    echo "service_cache_fixture $1"
+  } >"${WORK}/hanging-service.sh"
+}
+hanging_left() {
+  local pid
+  [[ -s "${WORK}/hanging-pids" ]] || echo "never started"
+  for pid in $(cat "${WORK}/hanging-pids"); do kill -0 "${pid}" 2>/dev/null && { echo "running"; kill -9 "${pid}"; }; done
+  grep -E 'root services|handed back' "${WORK}/cache-calls"
+  with_operation_lock 0 /usr/bin/true && echo "lock free"
+}
+hanging_service hang
+output="$(with_operation_lock 1 /bin/bash "${WORK}/hanging-service.sh" 2>&1)"
+check 125 "$?" "a cache preparation that hangs is ended"
+check yes "$([[ "${output}" == *"did not finish within 5 minutes"*"tailscale"*"was not run"* ]] && echo yes || echo "${output}")" \
+  "and the message says what happened"
+check "limit 300" "$(grep limit "${WORK}/cache-calls")" "after the same time as brew update"
+check "lock free" "$(hanging_left)" "with brew's children gone, no root Homebrew and the operation lock free"
+# Ctrl-C and a closed terminal reach the whole group, but not brew, which has its own.
+{
+  printf 'BREWAU_STATE_DIR=%q\n' "${BREWAU_STATE_DIR}"
+  declare -f passthrough_env with_operation_lock
+  printf 'with_operation_lock 1 /bin/bash %q\n' "${WORK}/hanging-service.sh"
+} >"${WORK}/terminal.sh"
+for signal in INT HUP; do
+  hanging_service interrupt
+  /usr/bin/perl -e 'setpgrp(0, 0); $SIG{INT} = $SIG{HUP} = "DEFAULT"; exec { $ARGV[0] } @ARGV' \
+    /bin/bash "${WORK}/terminal.sh" >"${WORK}/terminal.out" 2>&1 &
+  hanging=$!
+  for ((i = 0; i < 200; i++)); do [[ -s "${WORK}/hanging-pids" ]] && break; sleep 0.05; done
+  kill -s "${signal}" -- "-${hanging}"
+  wait "${hanging}" 2>/dev/null
+  # The lock is held until brew has ended.
+  for ((i = 0; i < 100; i++)); do with_operation_lock 0 /usr/bin/true 2>/dev/null && break; sleep 0.05; done
+  # A hangup ends bash and so the lock at once; the watchdog then needs up to 2 seconds.
+  [[ "${signal}" == INT ]] || for ((i = 0; i < 100; i++)); do
+    # shellcheck disable=SC2046
+    kill -0 $(cat "${WORK}/hanging-pids") 2>/dev/null || break
+    sleep 0.05
+  done
+  check "lock free" "$(hanging_left)" "${signal} in the terminal also ends brew"
+done
+
+for scenario in writable parent-writable nested-writable readable acl link derived-link source-link source-directory-link source-fifo root-env system-env xdg-root-env; do
+  output="$(service_cache_fixture "${scenario}" 2>&1)"
+  check 1 "$?" "cache preparation refuses ${scenario}"
+  case "${scenario}" in
+    source-directory-link) reason='cannot open API cache directory' ;;
+    source-*) reason='unsafe signed API cache file' ;;
+    *-env) reason='remove HOMEBREW_CACHE from' ;;
+    *) reason='unsafe root Homebrew cache' ;;
+  esac
+  check yes "$([[ "${output}" == *"${reason}"* ]] && echo yes)" "cache preparation explains ${scenario}"
+  check no "$(grep -Eq 'root services|handed back' "${WORK}/cache-calls" && echo yes || echo no)" \
+    "cache preparation refuses ${scenario} before root Homebrew or keg hand-back"
+done
+
 # --- brewau_bound_update ------------------------------------------------------
 check 7 "$(brewau_bound_update 1 /bin/bash -c 'exit 7'; echo "$?")" "preserves a normal brew error"
 update_lock="${WORK}/brew-update.lock"

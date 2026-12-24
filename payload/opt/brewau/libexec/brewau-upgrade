@@ -313,11 +313,10 @@ restart_system_services() {
     brewau_service_allowed "${name}" || continue
     brewau_service_loaded system "${name}" || continue
     log "restarting system service ${name}"
-    if ! (brewau_exec_brew_as_root services restart "${name}"); then
+    if ! brewau_exec_brew_as_root restart "${name}" services restart "${name}"; then
       log "could not restart ${name}"
       result=1
     fi
-    brewau_release_service_keg "${name}"
   done
   return "${result}"
 }

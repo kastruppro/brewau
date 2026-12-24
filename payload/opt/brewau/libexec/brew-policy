@@ -387,17 +387,10 @@ run_then_protect_apps() {
   return "${rc}"
 }
 
-# Runs `brew services` as root, then hands a started service's keg back (see
-# brewau_release_service_keg).
 run_system_services() {
-  local rc=0
   # launchd (as root) writes the service logs here; keep it owned by us.
   mkdir -p "${HOMEBREW_PREFIX_PATH}/var/log" 2>/dev/null
-  (brewau_exec_brew_as_root "$@") || rc=$?
-  case "${SERVICE_ACTION}" in
-    start | restart) brewau_release_service_keg "${SERVICE_NAME}" >&2 ;;
-  esac
-  return "${rc}"
+  brewau_exec_brew_as_root "${SERVICE_ACTION}" "${SERVICE_NAME}" "$@"
 }
 
 # Keep the same kernel lock as the agent, without passing the descriptor to brew.
@@ -507,9 +500,11 @@ main() {
   local command=("$@")
   if [[ "${1:-}" == "-v" && $# -gt 1 ]]; then command=("${@:2}"); fi
   # Updates can migrate casks, including refreshes before an install or outdated.
+  # update-reset, cleanup and services share Homebrew's files or API cache with the
+  # scheduled job, which calls brew directly and so never waits for its own lock.
   if [[ $# -gt 0 ]] && {
     cask_command "${CASK_UNINSTALL_COMMANDS} migrate" "${command[@]}" ||
-      brewau_in_words "${command[0]}" "install upgrade outdated update update-reset" ||
+      brewau_in_words "${command[0]}" "install upgrade outdated update update-reset cleanup services" ||
       [[ "${command[0]}" == tap && ${#command[@]} -gt 1 ]]
   }; then
     # Source only this installed policy. Its worker still validates the original argv.

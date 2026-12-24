@@ -85,8 +85,14 @@ mock_curl() { return "${MOCK_CURL_RC}"; }
 clean_tmp() { :; }
 network_available() { [[ "${MOCK_OFFLINE:-0}" == 0 ]]; }
 # Mocked root brew and launchd: tailscale's and db's system daemons are loaded.
-brewau_exec_brew_as_root() { echo "root $*" >>"${CALLS}"; [[ "$*" != *"${MOCK_RESTART_FAILS:-none}"* ]]; }
-brewau_release_service_keg() { echo "release $1" >>"${CALLS}"; }
+brewau_exec_brew_as_root() {
+  local name="$2"
+  [[ "$1" == restart && "$#" == 5 ]] || return 1
+  shift 2
+  echo "root $*" >>"${CALLS}"
+  echo "release ${name}" >>"${CALLS}"
+  [[ "$*" != *"${MOCK_RESTART_FAILS:-none}"* ]]
+}
 launchctl() { [[ "$*" == "print system/homebrew.mxcl.tailscale" || "$*" == "print system/homebrew.mxcl.db" ]]; }
 
 # scenario <name>: resets state; set MOCK_* and config before calling run.

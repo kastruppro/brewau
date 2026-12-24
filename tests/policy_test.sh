@@ -499,15 +499,17 @@ lock_paths="$(
   main update
   main update-reset
   main -v update-reset -q
+  main cleanup
+  main services start tailscale
   main outdated
   main tap acme/tools
   main list
 )"
-if [[ "${lock_paths}" == $'locked -v reinstall --cask firefox\nlocked uninstall firefox\nlocked install --formula wget\nlocked migrate --cask firefox\nlocked update\nlocked update-reset\nlocked -v update-reset -q\nlocked outdated\nlocked tap acme/tools\ndirect list' ]]; then
+if [[ "${lock_paths}" == $'locked -v reinstall --cask firefox\nlocked uninstall firefox\nlocked install --formula wget\nlocked migrate --cask firefox\nlocked update\nlocked update-reset\nlocked -v update-reset -q\nlocked cleanup\nlocked services start tailscale\nlocked outdated\nlocked tap acme/tools\ndirect list' ]]; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: cask commands must use the operation lock, got:\n%s\n' "${lock_paths}"
+  printf 'FAIL: cache and cask operations must use the operation lock, got:\n%s\n' "${lock_paths}"
 fi
 
 # The audit log quotes arguments so free text cannot forge entries.

@@ -85,8 +85,37 @@ not reproduced; its likely cause was found on 2026-12-24 (see below).
   directories named objects. Doctor lists stale locks and points to the policy-approved
   update-reset command.
 
+### 0.10.3 fix
+
+- [x] On 2026-12-09, Homebrew 7.0.20 on the owner's second Mac refused to start the root
+  `tailscale` service because its API cache was missing. Prepare the cache as `_brewau`, then
+  copy only Homebrew's signed API files into a private root-owned cache for root service commands.
+  Refuse `HOMEBREW_CACHE` overrides in root's or the system's `brew.env` with a message
+  (a8902aa, 1acc0f4).
+
 ### Open follow-ups
 
+- [x] Live verified `brew services start tailscale` on 2026-12-24 in a macOS 27.3 VM with Homebrew
+  7.0.22, after reproducing the error with main: start, list, restart and stop, with a cold and a
+  warm cache.
+- [x] Homebrew creates a service's working and log directories itself, since 5.1.15. The first
+  version of the root cache ran root's brew with umask 077, which made new ones readable by root
+  only. It runs with 022 again; the root cache itself stays 0700.
+- [x] `brewau stop` right after a formula upgrade cancelled the cache preparation, so the root
+  service kept running the old version. The preparation is no longer cancelled.
+- [x] A root service command killed while it copied the API file left a `.api-*` file (about 17 MB)
+  in the root cache. The next copy removes it.
+- [x] The cache preparation for a root service had no time limit, so a slow download could hold the
+  operation lock for hours. It is stopped after 5 minutes with a message, like `brew update`, and
+  the service command is not run. The watchdog that enforces the limit also stops brew on Ctrl-C
+  or a closed terminal; otherwise that brew would have gone on without a limit.
+- [ ] Ctrl-C in `sudo brewau self-update` ends the agent and releases the operation lock, but setup and
+  brew go on without it, so a scheduled job can start next to them (older than 0.10.3). Let
+  `self-update-now` ignore INT, HUP, QUIT and TSTP, as `protect` does in `app/Agent.swift`.
+- [ ] After Ctrl-C `brewau_brew_worker` exits 143 instead of dying from the signal, so a script that
+  calls it goes on. Only seen with `brewau-setup self-update --now` run directly.
+- [ ] If `/opt/brewau/var/root-cache` is deleted by hand, commands for root services stop with only a
+  `find: ... No such file or directory`. `sudo brewau repair` creates it again; let the message say so.
 - Live verify self-update from 0.10.1 to 0.10.2.
 - [x] Measured on 2026-12-24 in a macOS 27.3 VM, after the change to batches: a package update
   with 5702 directories to lock took 18 seconds, a first install 34 and a repair 11. Before, setup

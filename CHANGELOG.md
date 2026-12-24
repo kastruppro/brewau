@@ -4,7 +4,7 @@ All notable changes to brewau. The format follows [Keep a Changelog](https://kee
 and versions follow [Semantic Versioning](https://semver.org/). Details of each finding behind
 0.4.0 are in [FIXES.md](FIXES.md).
 
-## [Unreleased]
+## [0.10.3] - Unreleased
 
 ### Added
 
@@ -22,12 +22,20 @@ and versions follow [Semantic Versioning](https://semver.org/). Details of each 
 - `brewau run` says that a scan or upgrade was requested, and that it does not start while another
   job is running. The log gets a line when that happens.
 - `sudo brewau trust-app` does not run while another setup command does.
+- `brew cleanup`, `brew update-reset` and `brew services` for `ALLOWED_SERVICES`, also `stop` and
+  `list`, wait up to 10 seconds while a scheduled job runs, and then say that another operation is
+  running.
 - For maintainers: `make tap` no longer rebuilds, and requires a signed, stapled package identical
   to the uploaded one. `make notarize` uses the shared notarize script (`NOTARY_AUTH` is gone).
   The design mockup and its make targets are removed.
 
 ### Fixed
 
+- With Homebrew 7.0.20, `brew services start` for a root service in `ALLOWED_SERVICES` (such as
+  `tailscale`) failed with “Root cannot download the missing API cache file”. brewau prepares
+  the cache as `_brewau`, then copies only Homebrew's signed API files into a private root-owned
+  cache for the root service command. `HOMEBREW_CACHE` overrides in root's or the system's
+  `brew.env` are refused with a message.
 - Setup and repair secure Homebrew's directories in batches instead of one at a time. With
   thousands of directories an install or update could run into the four-minute limit for setup.
 - Setup and repair no longer stop at files and folders in Homebrew that are locked in Finder
