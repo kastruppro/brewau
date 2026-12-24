@@ -30,7 +30,7 @@ WRITE_COMMANDS=" install reinstall upgrade uninstall remove rm autoremove cleanu
   link ln unlink pin unpin tap untap fetch analytics completions migrate "
 
 # Commands whose arguments are free text and never resolved as files.
-FREE_TEXT_COMMANDS=" search -S help -h --help commands "
+FREE_TEXT_COMMANDS=" search -S "
 
 # No --adopt: it registers an app the user already owns (and can still change)
 # as a cask, whose install and uninstall steps then run code from inside it.

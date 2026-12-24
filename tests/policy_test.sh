@@ -70,6 +70,23 @@ expect allow upgrade --ignore-pinned
 EXTRA_ALLOWED_OPTIONS=""
 expect deny install "--force --zap" wget
 
+# Help takes the name of a command, not a path or free text.
+expect allow help
+expect allow help install
+expect allow help firefox
+expect allow help --cask firefox
+expect allow --help install
+expect allow -h
+expect allow commands
+expect allow commands --quiet
+for cmd in help --help -h commands; do
+  expect deny "${cmd}" ../install
+  expect deny "${cmd}" /tmp/thing.rb
+  expect deny "${cmd}" "install wget"
+done
+expect allow search "/^py.*/" "two words"
+expect allow -S ../thing
+
 # Arbitrary code execution as _brewau.
 expect deny sh
 expect deny ruby -e 'puts 1'
