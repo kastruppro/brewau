@@ -347,7 +347,7 @@ brewau_check_config() {
 }
 
 brewau_tap_allowed() {
-  local tap
+  local tap LC_ALL=C
   tap="$(brewau_lower "$1")"
   [[ "${tap}" =~ ${BREWAU_OFFICIAL_TAP_RE} ]] && return 0
   brewau_in_words "${tap}" "${ALLOWED_TAPS}"
@@ -449,7 +449,8 @@ brewau_service_allowed() {
 # user/repo entry only against taps with the default GitHub remote, so taps
 # with a custom remote are listed by their remote URL.
 brewau_forbidden_taps() {
-  local dir user repo tap remote stripped ref out=""
+  # The caller's locale must not decide which remotes are safe to pass on.
+  local dir user repo tap remote stripped ref out="" LC_ALL=C
   for dir in "${HOMEBREW_PREFIX_PATH}"/Library/Taps/*/homebrew-*; do
     [[ -d "${dir}" ]] || continue
     user="$(basename "$(dirname "${dir}")")"

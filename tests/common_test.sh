@@ -53,6 +53,14 @@ make_tap evil weird 'https://example.com/a b'
 ALLOWED_TAPS="acme/tools"
 check "fail" "$( (brewau_forbidden_taps >/dev/null 2>&1) && echo ok || echo fail)" \
   "a remote that cannot be passed safely fails closed"
+for locale in en_US.UTF-8 kk_KZ.PT154; do
+  if ! locale -a | grep -Fx "${locale}" >/dev/null; then
+    echo "skipped: no ${locale} locale on this Mac"
+    continue
+  fi
+  check "fail" "$( (LC_ALL="${locale}"; brewau_forbidden_taps >/dev/null 2>&1) && echo ok || echo fail)" "also in ${locale}"
+  check "no" "$( (LC_ALL="${locale}"; brewau_tap_allowed "homebrew/a b") && echo yes || echo no)" "an official tap has a plain name in ${locale}"
+done
 
 # --- brewau_tap_remote_warnings ------------------------------------------------
 # An allowed tap's name says nothing about the server its code comes from.
