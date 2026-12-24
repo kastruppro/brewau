@@ -231,6 +231,23 @@ check_command() {
       done
       return 0
       ;;
+    help | --help | -h | commands)
+      # Homebrew prints the help of its built-in commands itself. Every word in
+      # these lists must be one.
+      local names=0
+      for arg in "$@"; do
+        if [[ "${arg}" == -* ]]; then
+          option_allowed "${arg}" || { deny_option "${arg}"; return; }
+          continue
+        fi
+        [[ "${cmd}" != commands ]] || { deny "brew commands takes no arguments"; return; }
+        names=$((names + 1))
+        [[ ${names} -eq 1 ]] || { deny "brew help takes one command"; return; }
+        brewau_in_words "${arg}" "${READ_COMMANDS} ${WRITE_COMMANDS} services" ||
+          { deny "'${arg}' is not a built-in command that the policy allows"; return; }
+      done
+      return 0
+      ;;
     update-reset)
       # Its arguments are repository paths (relative to /, where brew runs).
       for arg in "$@"; do

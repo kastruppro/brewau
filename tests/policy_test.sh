@@ -70,12 +70,25 @@ expect allow upgrade --ignore-pinned
 EXTRA_ALLOWED_OPTIONS=""
 expect deny install "--force --zap" wget
 
-# Help takes the name of a command, not a path or free text.
+# Help takes the name of one built-in command, not a path or free text.
 expect allow help
 expect allow help install
-expect allow help firefox
-expect allow help --cask firefox
+expect allow help services
+expect allow help search
+expect allow help rm
+expect allow help -v install
 expect allow --help install
+expect allow -v help install
+expect deny help firefox
+expect deny help --cask firefox
+expect deny help php-switcher 8.4
+expect deny help gem install x
+expect deny --help php-switcher 8.4
+expect deny -h php-switcher 8.4
+expect deny -v help php-switcher 8.4
+expect deny help install wget
+expect deny commands somename
+expect deny commands install
 expect allow -h
 expect allow commands
 expect allow commands --quiet
