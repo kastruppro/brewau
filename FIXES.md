@@ -179,8 +179,9 @@ Before the next release:
   - uninstall
   - setup killed at 8 points while locking an app: the app was always restored whole and signed
   - install through `brew install --cask`
-- [ ] Still to test: `make notarize`, `make tap`, self-update to a new version, the menu's content,
-  and App Management (SIP is off in the VM image).
+- [ ] Still to test: the menu's content, App Management (SIP is off in the VM image), the menu bar
+  app's restart after an upgrade, the automatic update after a scheduled run, and 0.10.2 installed
+  directly from its package.
 
 Known gaps:
 
@@ -231,7 +232,8 @@ Nice to have, left out of the 20:
 ## 2026-12-24: locale and brew help audit
 
 Audit of `9a5a9a5` and the tap repo, then a review of the fixes. Fixed on `fix/ponytail-2026-12-24`,
-not yet released. Checked against the code and Homebrew 7.0.22; tested with the shell suite (no root).
+released in 0.10.3. Checked against the code and Homebrew 7.0.22; tested with the shell suite (no
+root).
 
 - [x] The policy's command, name, tap, option and service checks are bash patterns that honoured
   the locale `sudo` forwards from the caller, so a crafted locale could make them accept input
@@ -300,6 +302,19 @@ not yet released. Checked against the code and Homebrew 7.0.22; tested with the 
 
 Reviewed on a frozen snapshot across the audit and both fix rounds, with each finding checked in
 the code before it was fixed. Full shell suite and lint queued on `55dac76`.
+
+### Open follow-ups from reviews
+
+- [ ] `sudo brewau config set`, or `reload`, between a failed first install and the retry makes setup
+  take the first install for finished: `cmd_reload` writes the sudoers file, which `cmd_install`
+  reads as that sign (together with `original-owner`). If the install failed before access was
+  granted, the user then gets no access to brew and the shell profile is not set up.
+  `brewau doctor` shows the two commands that fix it. In both 0.10.2 and 0.10.3.
+- [ ] The fixed `sleep 0.3` waits in `tests/setup_test.sh` should wait for the process instead.
+- [ ] `BREW_CHECK_FAILED` has no initial value, so a variable of that name in the environment would
+  silence the warning that the check for a running Homebrew failed.
+- [ ] `finish-install` ends with “Homebrew is still running” also when it could not check whether
+  it is, which is misleading.
 
 ## Fixed
 
